@@ -89,3 +89,39 @@ def test_ibkr_is_read_only():
     assert p + "create_order_instruction" not in connectors.NEEDS_APPROVAL
     assert not connectors.reads_outside_content(p + "get_account_positions")
     assert connectors.reads_outside_content("mcp__claude_ai_Gmail__get_thread")
+
+
+def test_diagram_is_cleaned_and_rows_kept():
+    w = clean_window({"title": "d", "panels": [{"type": "diagram", "diagram": {
+        "lanes": [{"id": "a", "label": "A", "onclick": "x"}, {"id": "b", "label": "B"}, {"id": "empty", "label": "E"}],
+        "nodes": [{"id": "1", "lane": "a", "row": 2, "label": "One", "detail": "d"},
+                  {"id": "2", "lane": "a", "row": 2, "label": "Two"},      # same row: moved to a free one
+                  {"id": "3", "lane": "b", "label": "<b>Three</b>"},       # no row: the first free
+                  {"id": "4", "lane": "nowhere", "label": "Lost"}],        # unknown lane: dropped
+        "edges": [{"from": "1", "to": "3", "label": "go"}, {"from": "1", "to": "4"}, {"from": "2", "to": "2"}],
+    }}]})
+    assert w["size"] == "large"
+    d = w["panels"][0]["diagram"]
+    assert [ln["id"] for ln in d["lanes"]] == ["a", "b"] and "onclick" not in d["lanes"][0]
+    assert [(n["id"], n["row"]) for n in d["nodes"]] == [("1", 2), ("2", 0), ("3", 0)]
+    assert d["nodes"][2]["label"] == "<b>Three</b>"  # plain text; the page sets it with textContent
+    assert d["edges"] == [{"from": "1", "to": "3", "label": "go"}]
+
+
+def test_architecture_views_survive_cleaning():
+    from core import architecture
+    for view in architecture.VIEWS:
+        src = architecture.window(view)["panels"][0]["diagram"]
+        d = clean_window(architecture.window(view))["panels"][0]["diagram"]
+        assert len(d["nodes"]) == len(src["nodes"]) and len(d["edges"]) == len(src["edges"])
+        assert [(n["id"], n["row"]) for n in d["nodes"]] == [(n["id"], n["row"]) for n in src["nodes"]]
+    assert architecture.window("nope")["title"] == architecture.window("overview")["title"]
+
+
+def test_show_architecture_opens_a_diagram_window():
+    from core import architecture, display_mcp
+    assert "mcp__display__show_architecture" in display_mcp.ALLOWED_TOOLS
+    board = WindowBoard()
+    asyncio.run(board.show(architecture.window("trades")))
+    (w,) = board.list()
+    assert w["title"] == "Trade watching and rules" and w["size"] == "full" and w["panels"][0]["type"] == "diagram"

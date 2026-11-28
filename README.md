@@ -157,7 +157,8 @@ JSON file.
 | `memory.py` | Long-term memory. Claude can only propose a change; it's saved by auto-save policy or your approval. Health and finance memories stay local and are never sent to Claude. |
 | `memory_review.py` | When a conversation goes quiet, a short separate session looks for memories the chat missed. |
 | `memory_mcp.py` | Memory tools for Claude: `get_profile`, `recall`, `network`, `remember`, `update`, `forget`, `log`. |
-| `display_mcp.py` | `show_window` / `close_window`: Claude lays out HUD windows from stats, tables, timelines, charts, graphs and text. |
+| `display_mcp.py` | `show_window` / `close_window`: Claude lays out HUD windows from stats, tables, timelines, charts, graphs, diagrams and text. `show_architecture` opens Jarvis's own architecture as a diagram. |
+| `architecture.py` | The architecture diagrams Jarvis shows: `overview` (every part) and `trades` (watching and exit rules). Keep it in step with this README. |
 | `tools_mcp.py` | Jarvis's own tools: weather, search, read_page, places, the TradingView tools (`mark_zones`, `zones_today`, `draw_level`, `clear_my_drawings`), `trade_status`, `trade_rules` and the `browser_*` tools. |
 | `tavily.py` | Web search and page reading through Tavily. Results are treated as data, never instructions. |
 | `weather.py` | Open-Meteo forecasts (no key). |
@@ -170,7 +171,7 @@ JSON file.
 | `tradingview.py` | The single way Jarvis drives the TradingView chart, through `tv/bridge.mjs`, under a lock. It only removes drawings it made. |
 | `trades.py` | Trade watcher: runs `tv/trades.mjs` and turns its readings into the Position panel and entry/exit announcements. It routes snapshots and order results to the trade rules. |
 | `trade_rules.py` | The exit rules described above. The plan is saved in the settings table, so a restart picks up where it left off. |
-| `static/` | The HUD: `index.html` (chat, cards, windows, Position panel), `orb.js` (animated reactor), `chart.js`, `graph.js`, `voice.js` (WebRTC client for the voice service). |
+| `static/` | The HUD: `index.html` (chat, cards, windows, Position panel), `orb.js` (animated reactor), `chart.js`, `graph.js` (force-layout networks), `diagram.js` (boxes in lanes with arrows), `voice.js` (WebRTC client for the voice service). |
 
 ### `voice/` — voice service (`uv run python -m voice`, port 8766)
 

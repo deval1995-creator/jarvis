@@ -8,14 +8,16 @@ size, its column layout, and a list of panels, each one of
     table   rows and columns
     items   a timeline / schedule
     chart   line, area, bar or pie/donut, one or more series
-    graph   a network of linked nodes
+    graph   a network of linked nodes (force layout: memories, people, topics)
+    diagram boxes in lanes with arrows (architecture, pipelines, flows)
     text    plain explanation
 
 The Core keeps the open windows and broadcasts them; the page draws them as
 floating, resizable HUD windows. Everything is plain data on the page (never
 HTML or code), so nothing a window carries can run.
 
-Tool names as Claude sees them: mcp__display__show_window, mcp__display__close_window.
+Tool names as Claude sees them: mcp__display__show_window, mcp__display__close_window,
+mcp__display__show_architecture (Jarvis's own diagram, from core/architecture.py).
 """
 
 from __future__ import annotations
@@ -28,10 +30,12 @@ from typing import Any
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+from core.architecture import VIEWS
+from core.architecture import window as architecture_window
 from core.db import utc_now
 
 SERVER_NAME = "display"
-TOOL_NAMES = ["show_window", "close_window"]
+TOOL_NAMES = ["show_window", "close_window", "show_architecture"]
 ALLOWED_TOOLS = [f"mcp__{SERVER_NAME}__{n}" for n in TOOL_NAMES]
 
 MAX_WINDOWS = 6
@@ -41,7 +45,8 @@ MAX_NODES, MAX_EDGES = 150, 400
 MAX_SERIES, MAX_POINTS = 8, 500
 TONES = {"up", "down", "warn", "neutral"}
 SIZES = {"small", "medium", "large", "full"}
-PANEL_TYPES = ("stats", "table", "items", "chart", "graph", "text", "image")
+PANEL_TYPES = ("stats", "table", "items", "chart", "graph", "diagram", "text", "image")
+MAX_LANES, MAX_DIAGRAM_NODES, MAX_DIAGRAM_EDGES, MAX_ROW = 8, 60, 120, 20
 MAX_IMAGE_CHARS = 3_000_000  # ~2 MB of base64
 CHART_KINDS = {"line", "area", "bar", "pie", "donut"}
 
@@ -72,6 +77,27 @@ _GRAPH = {"type": "object", "description": "A network of linked things (memories
                   "from": {"type": "string"}, "to": {"type": "string"}, "label": {"type": "string"},
               }, "required": ["from", "to"]}},
           }, "required": ["nodes"]}
+_DIAGRAM = {"type": "object",
+            "description": "A block diagram: boxes in lanes (columns, left to right) joined by arrows. For "
+                           "architecture, pipelines and how a process flows. Use graph for loose networks.",
+            "properties": {
+                "lanes": {"type": "array", "items": {"type": "object", "properties": {
+                    "id": {"type": "string"}, "label": {"type": "string"},
+                    "sub": {"type": "string", "description": "Small second line, e.g. a port or folder"},
+                }, "required": ["id", "label"]}},
+                "nodes": {"type": "array", "items": {"type": "object", "properties": {
+                    "id": {"type": "string"}, "label": {"type": "string"},
+                    "lane": {"type": "string", "description": "Lane id"},
+                    "row": {"type": "integer", "description": "Row in its lane (0 = top). Leave rows empty "
+                                                             "where arrows pass through a lane they cross."},
+                    "sub": {"type": "string", "description": "Short second line"},
+                    "detail": {"type": "string", "description": "Shown when hovered: what it does"},
+                }, "required": ["id", "label", "lane"]}},
+                "edges": {"type": "array", "items": {"type": "object", "properties": {
+                    "from": {"type": "string"}, "to": {"type": "string"},
+                    "label": {"type": "string", "description": "One or two words"},
+                }, "required": ["from", "to"]}},
+            }, "required": ["lanes", "nodes"]}
 _CHART = {"type": "object", "description": "A chart.",
           "properties": {
               "kind": {"type": "string", "enum": sorted(CHART_KINDS),
@@ -94,6 +120,7 @@ PANEL_SCHEMA = {
         "title": {"type": "string", "description": "Optional panel heading"},
         "span": {"type": "integer", "minimum": 1, "maximum": 3, "description": "Columns this panel spans"},
         "stats": _STATS, "table": _TABLE, "items": _ITEMS, "chart": _CHART, "graph": _GRAPH,
+        "diagram": _DIAGRAM,
         "text": {"type": "string", "description": "Plain text, a few short paragraphs, no markdown"},
     },
     "required": ["type"],
@@ -186,6 +213,38 @@ def _clean_graph(graph) -> dict | None:
     return {"nodes": nodes, "edges": edges} if nodes else None
 
 
+def _clean_diagram(d) -> dict | None:
+    if not (isinstance(d, dict) and d.get("lanes") and d.get("nodes")):
+        return None
+    lanes, lane_ids = [], set()
+    for ln in d["lanes"][:MAX_LANES]:
+        if isinstance(ln, dict) and ln.get("id") and _text(ln["id"], 40) not in lane_ids:
+            lane_ids.add(_text(ln["id"], 40))
+            lanes.append({"id": _text(ln["id"], 40), "label": _text(ln.get("label") or ln["id"], 40),
+                          "sub": _text(ln.get("sub"), 50)})
+    nodes, seen, used = [], set(), {}
+    for n in d["nodes"][:MAX_DIAGRAM_NODES]:
+        if not (isinstance(n, dict) and n.get("id")) or _text(n.get("lane"), 40) not in lane_ids:
+            continue
+        nid, lane = _text(n["id"], 80), _text(n["lane"], 40)
+        if nid in seen:
+            continue
+        row = _num(n.get("row"))
+        row = int(max(0, min(MAX_ROW, row))) if row is not None else None
+        taken = used.setdefault(lane, set())
+        if row is None or row in taken:  # no row, or a clash: the next free one
+            row = next(r for r in range(MAX_ROW + MAX_DIAGRAM_NODES + 1) if r not in taken)
+        taken.add(row)
+        seen.add(nid)
+        nodes.append({"id": nid, "lane": lane, "row": row, "label": _text(n.get("label") or nid, 40),
+                      "sub": _text(n.get("sub"), 50), "detail": _text(n.get("detail"), 400)})
+    edges = [{"from": _text(e["from"], 80), "to": _text(e["to"], 80), "label": _text(e.get("label"), 24)}
+             for e in (d.get("edges") or [])[:MAX_DIAGRAM_EDGES]
+             if isinstance(e, dict) and e.get("from") in seen and e.get("to") in seen and e["from"] != e["to"]]
+    lanes = [ln for ln in lanes if any(n["lane"] == ln["id"] for n in nodes)]
+    return {"lanes": lanes, "nodes": nodes, "edges": edges} if nodes else None
+
+
 def _clean_chart(chart) -> dict | None:
     if not isinstance(chart, dict) or chart.get("kind") not in CHART_KINDS:
         return None
@@ -218,7 +277,7 @@ def _clean_image(img) -> dict | None:
 
 
 CLEANERS = {"image": _clean_image, "stats": _clean_stats, "table": _clean_table, "items": _clean_items,
-            "chart": _clean_chart, "graph": _clean_graph}
+            "chart": _clean_chart, "graph": _clean_graph, "diagram": _clean_diagram}
 
 
 def _clean_panel(p: dict) -> dict | None:
@@ -251,7 +310,7 @@ def clean_window(args: dict) -> dict:
         if args.get(kind) is not None:
             panels.append(_clean_panel({"type": kind, kind: args[kind]}))
     win["panels"] = [p for p in panels if p][:MAX_PANELS]
-    has_graph_or_chart = any(p["type"] in ("graph", "chart") for p in win["panels"])
+    has_graph_or_chart = any(p["type"] in ("graph", "chart", "diagram") for p in win["panels"])
     size = args.get("size")
     win["size"] = size if size in SIZES else ("large" if has_graph_or_chart or len(win["panels"]) > 2 else "medium")
     cols = _num(args.get("columns"))
@@ -305,7 +364,8 @@ def build_display_server(board: WindowBoard):
           "Open (or update) a window on Deval's screen. You decide how to show the answer: pick the size, the "
           "number of columns, and a list of panels, mixing types freely: stats (headline numbers), table, "
           "items (timeline), chart (line/area over time, bar to compare amounts, pie/donut for shares), graph "
-          "(how things connect), text (explanation). Fetch the data first. Then reply with one short spoken "
+          "(a loose network of linked things), diagram (boxes in lanes with arrows: architecture, pipelines, "
+          "flows), text (explanation). Fetch the data first. Then reply with one short spoken "
           "sentence, not the window's contents.",
           SHOW_SCHEMA)
     async def show_window(args: dict) -> dict:
@@ -321,4 +381,20 @@ def build_display_server(board: WindowBoard):
         closed = await board.close(str(args.get("id", "")))
         return _ok(f"Closed {len(closed)} window(s)." if closed else "No such window is open.")
 
-    return create_sdk_mcp_server(name=SERVER_NAME, version="1.0.0", tools=[show_window, close_window])
+    @tool("show_architecture",
+          "Show Jarvis's own architecture as a diagram window: 'overview' (every part and how they connect) or "
+          "'trades' (how trade watching and the exit rules flow). Use this, not show_window, whenever Deval asks "
+          "how Jarvis is built or works. Then say one short sentence.",
+          {"type": "object", "properties": {
+              "view": {"type": "string", "enum": sorted(VIEWS)},
+              "replace": {"type": "string", "description": "Id of an open window to update"}}})
+    async def show_architecture(args: dict) -> dict:
+        win_args = architecture_window(str(args.get("view") or "overview"))
+        if args.get("replace"):
+            win_args["replace"] = args["replace"]
+        win = await board.show(win_args)
+        return _ok(f"Window {win['id']} is on screen: {win['title']}. Don't read it out; one sentence is "
+                   f"enough. Hovering a box shows what it does.")
+
+    return create_sdk_mcp_server(name=SERVER_NAME, version="1.0.0",
+                                 tools=[show_window, close_window, show_architecture])

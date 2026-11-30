@@ -219,6 +219,7 @@ the repo there, so development sessions in this folder don't load the persona.
 | `install_autostart.cmd` | Starts the supervisor at login. |
 | `sdk_smoke.py` | Checks the Agent SDK answers on the Pro plan, and how fast. |
 | `voice_e2e.py` | End-to-end voice test with generated speech; no microphone needed. |
+| `open_tradingview.py` | Opens TradingView with the debug port Jarvis needs (reopens it if it's open without). The "TradingView (Jarvis)" desktop and Start-menu shortcuts run it. |
 
 ### `tests/`
 

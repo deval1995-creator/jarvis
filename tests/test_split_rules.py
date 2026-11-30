@@ -1,0 +1,552 @@
+"""The split rules against a simulated IBKR broker with linked brackets.
+
+Each entry order buys 1 contract; once it fills, its bracket children appear: a stop and (for the PT legs) a
+take-profit limit, both with `parent` = the entry order's id. A bracket's TP and stop are linked: when one
+fills, the broker cancels the other. Working sell orders may never add up to more than the position, where a
+bracket's TP + stop count once ("THIS ACCOUNT MAY NOT HOLD UNCOVERED OPTIONS POSITIONS").
+"""
+import asyncio
+import time
+from datetime import datetime
+
+from core import trade_rules as tr
+from core import trades
+from core.scheduler import ET
+from core.split_rules import SplitRules
+
+SYM = "OPRA:QQQ261130C656.0"
+T0 = datetime(2026, 11, 30, 10, 0, tzinfo=ET).timestamp()  # a Monday, 10:00 ET
+UNCOVERED = "THIS ACCOUNT MAY NOT HOLD UNCOVERED OPTIONS POSITIONS"
+CFG = dict(tr.DEFAULTS)
+
+
+class Broker:
+    """A tiny IBKR-like broker: entry orders with brackets, one long position, fills, a price."""
+
+    def __init__(self, broker_id="paper"):
+        self.qty, self.avg, self.bid = 0, None, None
+        self.broker_id = broker_id
+        self.orders = {}       # id -> order (buys and sells)
+        self.legs = {}         # entry id -> {"tp", "stop"} its bracket, for when it fills
+        self.fills = []
+        self.n = 0
+        self.rejected = []     # every order the broker refused, with why
+        self.uncovered = []    # any moment the working sells added up to more than the position
+        self.reject_legs = {}  # leg index -> error, at entry
+        self.linger = False    # a filled TP's own stop stays working (IBKR hasn't cancelled it yet)
+
+    def _id(self, p="o"):
+        self.n += 1
+        return f"{p}{self.n}"
+
+    def _new(self, kind, price, parent=None, qty=1):
+        oid = self._id()
+        self.orders[oid] = {"id": oid, "symbol": SYM, "side": "sell", "qty": qty, "status": 6, "parent": parent,
+                            "type": kind, "stop": price if kind == "stop" else None, "limit": price if kind == "limit" else None}
+        return oid
+
+    def sells(self):
+        return [o for o in self.orders.values() if o["side"] == "sell"]
+
+    def covered(self, change=None):
+        """What the working sells add up to; a bracket (same parent) counts once, at its larger leg."""
+        groups = {}
+        for o in self.sells():
+            q = change[1] if change and o["id"] == change[0] else o["qty"]
+            key = o["parent"] or o["id"]
+            groups[key] = max(groups.get(key, 0), q)
+        return sum(groups.values())
+
+    def _check(self):
+        if self.covered() > self.qty:
+            self.uncovered.append((self.covered(), self.qty))
+
+    def snap(self):
+        pos = [{"id": "1", "symbol": SYM, "name": "QQQ 656 Call", "qty": self.qty, "side": "long", "avg": self.avg,
+                "pl": None, "last": self.bid, "bid": self.bid}] if self.qty else []
+        return {"status": "ok", "broker": "Paper Trading", "broker_id": self.broker_id, "positions": pos,
+                "working": [dict(o) for o in self.orders.values()], "fills": list(self.fills)}
+
+    def _refuse(self, r, why):
+        self.rejected.append(why)
+        return {**r, "ok": False, "error": why}
+
+    def apply(self, a):
+        """Run an action like tv/trades.mjs and IBKR would, and return its result line."""
+        r = {"type": "result", "req": a["req"], "ok": True}
+        if a["cmd"] == "enter":
+            ids, errors = [], []
+            for i, leg in enumerate(a["legs"]):
+                if i in self.reject_legs:
+                    ids.append(None)
+                    errors.append(self.reject_legs[i])
+                    continue
+                oid = self._id("e")
+                self.orders[oid] = {"id": oid, "symbol": SYM, "side": "buy", "qty": 1, "status": 6, "parent": None,
+                                    "type": "market", "stop": None, "limit": None}
+                self.legs[oid] = leg
+                ids.append(oid)
+                errors.append(None)
+            return {**r, "ok": any(e is None for e in errors), "ids": ids, "errors": errors}
+        if a["cmd"] == "cancel":
+            o = self.orders.get(a["id"])
+            if o is None:
+                return r
+            if o["side"] == "buy" and a["id"] not in (a.get("entry_ids") or []):
+                return self._refuse(r, "not a sell order")
+            del self.orders[a["id"]]
+            return r
+        if a["cmd"] == "modify":
+            o = self.orders[a["id"]]
+            if a.get("kind") == "limit":
+                assert o["type"] == "limit" and o["parent"], "only a bracket TP is modified as a limit"
+            else:
+                assert o["type"] == "stop"
+            if self.covered((a["id"], a["qty"])) > self.qty:
+                return self._refuse(r, UNCOVERED)
+            o.update(qty=a["qty"], **({"limit": a["price"]} if a.get("kind") == "limit" else {"stop": a["price"]}))
+            return {**r, "id": a["id"]}
+        if a["cmd"] == "place":
+            assert a["kind"] in ("stop", "limit")
+            if self.covered() + a["qty"] > self.qty:
+                return self._refuse(r, UNCOVERED)
+            return {**r, "id": self._new(a["kind"], a["price"], qty=a["qty"])}
+        if a["cmd"] == "close":
+            if self.covered():
+                return self._refuse(r, UNCOVERED)
+            self.fills.append({"id": self._id("m"), "symbol": SYM, "side": "sell", "avg": self.bid, "type": "market",
+                               "qty": self.qty, "filled": self.qty})
+            self.qty = 0
+            return r
+        raise AssertionError(f"unknown command {a}")
+
+    def fill_entries(self, which=None, avg=2.66):
+        """The entry orders fill (all, or the given leg indexes), at TradingView's average `avg`."""
+        entries = [oid for oid, o in self.orders.items() if o["side"] == "buy"]
+        for i, oid in enumerate(entries):
+            if which is not None and i not in which:
+                continue
+            del self.orders[oid]
+            self.fills.append({"id": oid, "symbol": SYM, "side": "buy", "avg": avg, "type": "market", "qty": 1, "filled": 1})
+            self.qty += 1
+            leg = self.legs[oid]
+            self._new("stop", leg["stop"], parent=oid)
+            if leg["tp"] is not None:
+                self._new("limit", leg["tp"], parent=oid)
+        self.avg, self.bid = avg, avg
+
+    def move(self, price):
+        """The bid moves: resting orders fill, and a filled bracket child cancels its sibling."""
+        self.bid = price
+        for oid, o in list(self.orders.items()):
+            if oid not in self.orders or o["side"] != "sell" or not self.qty:
+                continue
+            hit = (o["type"] == "limit" and price >= o["limit"]) or (o["type"] == "stop" and price <= o["stop"])
+            if not hit:
+                continue
+            q = min(o["qty"], self.qty)
+            self.qty -= q
+            del self.orders[oid]
+            self.fills.append({"id": oid, "symbol": SYM, "side": "sell", "avg": o["limit"] or o["stop"], "type": o["type"],
+                               "qty": q, "filled": q})
+            if o["parent"] and not (self.linger and o["type"] == "limit"):
+                for sid, s in list(self.orders.items()):
+                    if s["parent"] == o["parent"]:
+                        del self.orders[sid]
+        self._check()
+
+
+def entry(qty=3, req="enter-1"):
+    legs = [{"role": "pt1", "tp": 2.91, "stop": 2.25}] + ([{"role": "pt2", "tp": 3.17, "stop": 2.25}] if qty == 3 else []) \
+        + [{"role": "runner", "tp": None, "stop": 2.25}]
+    return {"symbol": SYM, "name": "QQQ 656 Call (today)", "qty": qty, "legs": legs, "stop_pct": 15, "ask": 2.64,
+            "sent_at": T0, "req": req}
+
+
+def enter_cmd(e):
+    return {"cmd": "enter", "req": e["req"], "symbol": e["symbol"], "side": 1,
+            "legs": [{"tp": leg["tp"], "stop": leg["stop"]} for leg in e["legs"]]}
+
+
+def run(sr, b, now, acts=None, events=None):
+    """Feed results back until nothing more happens. Returns all events. Checks coverage after every action."""
+    events = list(events or [])
+    acts = list(acts or [])
+    for _ in range(20):
+        while acts:
+            a = acts.pop(0)
+            more_a, more_e = sr.result(b.apply(a), now)
+            b._check()
+            acts += more_a
+            events += more_e
+        now += 5  # past the settle time
+        a2, e2 = sr.step(b.snap(), now)
+        events += e2
+        if not a2:
+            return events, now
+        acts = a2
+    raise AssertionError("rules never settled")
+
+
+def started(qty=3, store=None, reject=None):
+    """Entry sent and answered; nothing filled yet."""
+    b = Broker()
+    b.reject_legs = dict(reject or {})
+    sr = SplitRules(dict(CFG), store)
+    e = entry(qty)
+    sr.expect(e)
+    acts, events = sr.result(b.apply(enter_cmd(e)), T0 + 0.5)
+    assert acts == []
+    return sr, b, events
+
+
+def entered(qty=3, fill=None, avg=2.66, store=None):
+    sr, b, events = started(qty, store)
+    b.fill_entries(fill, avg)
+    events, now = run(sr, b, T0 + 1, None, events)
+    return sr, b, events, now
+
+
+def stops(b):
+    return sorted((o for o in b.orders.values() if o["type"] == "stop"), key=lambda o: int(o["id"][1:]))
+
+
+def tps(b):
+    return sorted((o for o in b.orders.values() if o["type"] == "limit"), key=lambda o: int(o["id"][1:]))
+
+
+def texts(events):
+    return [e["text"] for e in events]
+
+
+# ---------- the simulated broker itself ----------
+
+def test_simulator_links_brackets_and_refuses_uncovered_sells():
+    b = Broker()
+    b.apply(enter_cmd(entry(2)) | {"req": "x"})
+    b.fill_entries()
+    assert b.qty == 2 and b.covered() == 2                  # 2 brackets: stop+TP count once, runner's stop once
+    r = b.apply({"cmd": "place", "req": "p", "symbol": SYM, "kind": "stop", "qty": 1, "price": 2.0})
+    assert r["ok"] is False and b.rejected == [UNCOVERED]  # an unlinked third sell would exceed the 2 held
+    [tp] = tps(b)
+    b.move(tp["limit"])                                     # the TP fills: its own stop goes with it
+    assert b.qty == 1 and len(stops(b)) == 1 and stops(b)[0]["parent"] != tp["parent"]
+
+
+# ---------- after the fills ----------
+
+def test_fills_correct_prices_to_the_real_average():
+    sr, b, ev, now = entered(3, avg=2.66)                   # asked 2.64, filled 2.66
+    assert [s["stop"] for s in stops(b)] == [2.27, 2.27, 2.27]
+    assert [t["limit"] for t in tps(b)] == [2.93, 3.20]
+    assert any("3.20" in t and "2.93" in t and "2.27" in t for t in texts(ev))
+    pub = sr.public()
+    assert pub["mode"] == "split" and pub["state"] == "armed" and pub["n0"] == 3 and pub["k"] == 0
+    assert [s["label"] for s in pub["steps"]] == ["PT1 2.93", "PT2 3.20"] and pub["stop"] == 2.27
+    assert sr.entry is None and b.rejected == [] and b.uncovered == []
+    assert sorted(leg["role"] for leg in sr.plan.legs) == ["pt1", "pt2", "runner"]
+
+
+def test_drag_one_stop_before_pt1_moves_the_others():
+    sr, b, ev, now = entered(3)
+    stops(b)[1]["stop"] = 2.40                              # Deval drags one stop line
+    ev, now = run(sr, b, now)
+    assert [s["stop"] for s in stops(b)] == [2.40, 2.40, 2.40]
+    assert sr.plan is not None and sr.public()["stop"] == 2.40
+    stops(b)[2]["stop"] = 2.35                              # the last one he moved wins
+    ev, now = run(sr, b, now)
+    assert [s["stop"] for s in stops(b)] == [2.35, 2.35, 2.35] and b.rejected == []
+
+
+def test_pt1_fill_moves_remaining_stops_to_break_even():
+    sr, b, ev, now = entered(2)
+    b.move(2.93)                                            # PT1 rests at IBKR and fills there
+    ev, now = run(sr, b, now)
+    assert b.qty == 1 and [s["stop"] for s in stops(b)] == [2.69] and tps(b) == []
+    assert texts(ev) == ["PT1 sold, sir. 1 at 2.93. Stop to break-even: 2.69."]
+    sr, b, ev, now = entered(3)
+    b.move(2.93)
+    ev, now = run(sr, b, now)
+    assert b.qty == 2 and [s["stop"] for s in stops(b)] == [2.69, 2.69]
+    assert texts(ev) == ["PT1 sold, sir. 1 at 2.93. Stop to break-even: 2.69. PT2 at 3.20 next."]
+    assert b.rejected == [] and b.uncovered == []
+
+
+def test_pt1_waits_for_ibkr_to_cancel_the_filled_brackets_stop():
+    sr, b, ev, now = entered(2)
+    b.linger = True
+    b.move(2.93)                                            # PT1 filled; its own stop still shows working
+    acts, ev = sr.step(b.snap(), now + 5)
+    assert acts == []                                       # a modify now would be refused as uncovered
+    pt1_entry = next(iter(b.legs))
+    for s in [s for s in stops(b) if s["parent"] == pt1_entry]:
+        del b.orders[s["id"]]                               # IBKR catches up
+    ev, now = run(sr, b, now + 5)
+    assert [s["stop"] for s in stops(b)] == [2.69] and b.rejected == []
+
+
+def test_pt2_fill_locks_runner():
+    sr, b, ev, now = entered(3)
+    b.move(2.93)
+    ev, now = run(sr, b, now)
+    b.move(3.20)
+    ev, now = run(sr, b, now)
+    assert b.qty == 1 and [s["stop"] for s in stops(b)] == [2.93]   # +10%
+    assert texts(ev) == ["PT2 sold, sir. 1 at 3.20. Runner locked at 2.93."]
+    assert sr.public()["k"] == 2 and all(s["done"] for s in sr.public()["steps"])
+
+
+def test_runner_trails_the_bid():
+    sr, b, ev, now = entered(2)
+    b.move(2.93)
+    ev, now = run(sr, b, now)
+    b.move(3.10)                                            # below +20%: no trail yet
+    ev, now = run(sr, b, now)
+    assert stops(b)[0]["stop"] == 2.69
+    b.move(3.20)                                            # +20%: 10% below = 2.88, floor +10% = 2.93
+    ev, now = run(sr, b, now)
+    assert stops(b)[0]["stop"] == 2.93 and sr.public()["trailing"]
+    b.move(3.30)                                            # 2.97: a step under 0.05 isn't sent
+    ev, now = run(sr, b, now)
+    assert stops(b)[0]["stop"] == 2.93
+    b.move(3.60)
+    ev, now = run(sr, b, now)
+    assert stops(b)[0]["stop"] == 3.24 and "Trailing. Stop up to 3.24." in texts(ev)
+    b.move(3.40)                                            # never moves down
+    ev, now = run(sr, b, now)
+    assert stops(b)[0]["stop"] == 3.24
+    b.move(3.24)                                            # trailing stop hit
+    ev, now = run(sr, b, now)
+    assert b.qty == 0 and not b.orders and sr.plan is None and b.rejected == []
+
+
+def test_stop_dragged_after_pt1_is_takeover():
+    sr, b, ev, now = entered(3)
+    b.move(2.93)
+    ev, now = run(sr, b, now)
+    stops(b)[0]["stop"] = 2.50                              # he moves a stop after PT1
+    ev, now = run(sr, b, now)
+    assert sr.plan is None and "Understood, sir: you moved the stop. I've stepped back." in texts(ev)
+    assert sorted(s["stop"] for s in stops(b)) == [2.50, 2.69]   # his stop left alone
+    assert sr.handover == SYM                               # the trade watcher's guard takes it from here
+
+
+# ---------- partial fills ----------
+
+def test_partial_fill_replans():
+    # 3 ordered, the PT1 and PT2 legs filled: roles pt1 + runner; the PT2 leg's TP is cancelled
+    sr, b, ev = started(3)
+    b.fill_entries({0, 1})
+    acts, _ = sr.step(b.snap(), T0 + 2)
+    assert acts == []                                       # not yet: the third may still fill
+    acts, ev2 = sr.step(b.snap(), T0 + 5.5)                 # no fill within 5 s: cancel what's still working
+    [c] = acts
+    assert c["cmd"] == "cancel" and b.orders[c["id"]]["side"] == "buy" and c["id"] in c["entry_ids"]
+    ev, now = run(sr, b, T0 + 5.5, acts, ev + ev2)
+    assert not [o for o in b.orders.values() if o["side"] == "buy"]
+    assert sorted(leg["role"] for leg in sr.plan.legs) == ["pt1", "runner"]
+    assert [t["limit"] for t in tps(b)] == [2.93] and [s["stop"] for s in stops(b)] == [2.27, 2.27]
+    assert sr.entry is None and any("2 of 3" in t for t in texts(ev))
+    # the PT2 and runner legs filled: the PT2 leg becomes PT1, its TP moved down to PT1
+    sr, b, ev = started(3)
+    b.fill_entries({1, 2})
+    ev, now = run(sr, b, T0 + 1, None, ev)
+    assert sorted(leg["role"] for leg in sr.plan.legs) == ["pt1", "runner"]
+    assert [t["limit"] for t in tps(b)] == [2.93]
+    b.move(2.93)
+    ev, now = run(sr, b, now)
+    assert b.qty == 1 and [s["stop"] for s in stops(b)] == [2.69] and b.rejected == []
+    # one filled: the runner, time exit only, its TP cancelled, its stop kept
+    sr, b, ev = started(3)
+    b.fill_entries({0})
+    ev, now = run(sr, b, T0 + 1, None, ev)
+    assert [leg["role"] for leg in sr.plan.legs] == ["runner"] and tps(b) == []
+    assert [s["stop"] for s in stops(b)] == [2.27] and sr.public()["steps"] == []
+    b.move(3.60)
+    ev, now = run(sr, b, now)
+    assert [s["stop"] for s in stops(b)] == [2.27] and b.rejected == [] and b.uncovered == []
+
+
+def test_rejected_leg_replans_to_what_was_placed():
+    sr, b, ev = started(3, reject={1: "margin"})
+    assert any("margin" in t for t in texts(ev))
+    b.fill_entries()
+    ev, now = run(sr, b, T0 + 1, None, ev)
+    assert sorted(leg["role"] for leg in sr.plan.legs) == ["pt1", "runner"]
+    assert [t["limit"] for t in tps(b)] == [2.93] and b.rejected == []
+
+
+def test_entry_refused_clears_the_entry():
+    sr = SplitRules(dict(CFG))
+    sr.expect(entry(3))
+    acts, ev = sr.result({"type": "result", "req": "enter-1", "ok": False, "error": "a QQQ option buy is already working"}, T0)
+    assert sr.entry is None and sr.public()["state"] == "off"
+    assert texts(ev) == ["Entry refused: a QQQ option buy is already working."]
+
+
+def test_no_fill_in_5s_cancels_the_entry_and_clears():
+    sr, b, ev = started(2)
+    acts, _ = sr.step(b.snap(), T0 + 3)
+    assert acts == [] and sr.public()["state"] == "entering"
+    acts, ev = sr.step(b.snap(), T0 + 5.5)
+    assert [a["cmd"] for a in acts] == ["cancel", "cancel"] and all(a["entry_ids"] for a in acts)
+    ev, now = run(sr, b, T0 + 5.5, acts, ev)
+    assert not b.orders and sr.entry is None and sr.plan is None and b.rejected == []
+    assert any("No fill" in t for t in texts(ev))
+
+
+def test_no_answer_to_the_entry_gives_up():
+    sr = SplitRules(dict(CFG))
+    sr.expect(entry(2))
+    acts, ev = sr.step(Broker().snap(), T0 + 20)
+    assert acts == [] and sr.entry is None and ev and ev[0]["level"] == "warn"
+
+
+# ---------- his TP ----------
+
+def test_tp_dragged_by_him_is_kept():
+    # dragged before the correction: the correction leaves it
+    sr, b, ev = started(3)
+    b.fill_entries()
+    tps(b)[0]["limit"] = 3.05
+    ev, now = run(sr, b, T0 + 1, None, ev)
+    assert [t["limit"] for t in tps(b)] == [3.05, 3.20]
+    assert [leg["tp_moved_by_him"] for leg in sr.plan.legs if leg["role"] != "runner"] == [True, False]
+    # dragged after: no modify, no takeover
+    tps(b)[1]["limit"] = 3.50
+    acts, ev = sr.step(b.snap(), now + 5)
+    assert acts == [] and sr.plan is not None
+    ev, now = run(sr, b, now)
+    assert [t["limit"] for t in tps(b)] == [3.05, 3.50] and sr.plan.legs[1]["tp_moved_by_him"]
+    assert [s["label"] for s in sr.public()["steps"]] == ["PT1 3.05", "PT2 3.50"]
+    b.move(3.05)                                            # his target fills: that's PT1
+    ev, now = run(sr, b, now)
+    assert sr.plan.k == 1 and [s["stop"] for s in stops(b)] == [2.69, 2.69]
+
+
+# ---------- the time exit ----------
+
+def test_time_exit_cancels_all_then_closes():
+    sr, b, ev, now = entered(3)
+    late = datetime(2026, 11, 30, 15, 30, 1, tzinfo=ET).timestamp()
+    acts, ev = sr.step(b.snap(), late)
+    assert [a["cmd"] for a in acts] == ["cancel"] * 5       # 3 stops + 2 TPs, before any sale
+    ev, now = run(sr, b, late, acts, ev)
+    assert b.qty == 0 and not b.orders and sr.plan is None
+    assert any("Closed you out at market" in t for t in texts(ev))
+    assert b.rejected == [] and b.uncovered == []
+
+
+# ---------- restart ----------
+
+class Mem:
+    v = None
+
+    def load(self):
+        return self.v
+
+    def save(self, v):
+        self.v = v
+
+
+def test_restart_restores_split_plan():
+    mem = Mem()
+    sr, b, ev, now = entered(3, store=mem)
+    b.move(2.93)
+    ev, now = run(sr, b, now)
+    again = SplitRules(dict(CFG), store=mem)
+    assert again.active()
+    again.step(b.snap(), now + 60)
+    assert again.plan and again.plan.k == 1 and len(again.plan.legs) == 3
+    b.move(3.20)
+    ev, now = run(again, b, now + 60)
+    assert [s["stop"] for s in stops(b)] == [2.93] and "PT2 sold" in texts(ev)[0]
+
+
+def test_restart_with_the_position_gone_forgets_the_plan():
+    mem = Mem()
+    sr, b, ev, now = entered(2, store=mem)
+    again = SplitRules(dict(CFG), store=mem)
+    again.step(Broker().snap(), now + 60)
+    assert again.plan is None and not again.active() and mem.v is None
+
+
+def test_settings_store_keeps_its_own_key(tmp_path):
+    from core import db
+    conn = db.connect(tmp_path / "j.db")
+    tr.SettingsStore(conn).save({"a": 1})
+    s = tr.SettingsStore(conn, SplitRules.KEY)
+    assert s.load() is None
+    s.save({"b": 2})
+    assert s.load() == {"b": 2} and tr.SettingsStore(conn).load() == {"a": 1}
+
+
+# ---------- a whole trade ----------
+
+def test_simulator_never_sees_uncovered():
+    sr, b, ev, now = entered(3, avg=2.66)
+    stops(b)[0]["stop"] = 2.40                              # he drags a stop before PT1
+    ev, now = run(sr, b, now)
+    for px in (2.80, 2.93, 3.05, 3.20, 3.40, 3.70, 4.00):   # PT1, PT2, then the runner trails
+        b.move(px)
+        ev, now = run(sr, b, now)
+    assert stops(b)[0]["stop"] == 3.60
+    b.move(3.55)                                            # trailing stop hit
+    ev, now = run(sr, b, now)
+    assert b.qty == 0 and not b.orders and sr.plan is None
+    assert b.rejected == [] and b.uncovered == []
+
+
+# ---------- the trade watcher ----------
+
+def watcher():
+    """The watcher steps the rules on the real clock: no time exit, and entries stamped now."""
+    cfg = {**CFG, "time_exit": False}
+    w = trades.TradeWatcher(rules=tr.RuleBook(cfg), split=SplitRules(dict(cfg)))
+    sent = []
+
+    async def send(cmd):
+        sent.append(cmd)
+
+    w.send = send
+    return w, sent
+
+
+def test_watcher_routes_to_the_split_rules_and_clears_the_pending_entry():
+    w, sent = watcher()
+    b = Broker()
+    e = {**entry(3), "sent_at": time.time()}
+    w.pending_entry = e
+    w.split.expect(e)
+    asyncio.run(w.handle(b.apply(enter_cmd(e))))
+    assert w.pending_entry is not None and w.status()["rules"]["state"] == "entering"
+    b.fill_entries()
+    asyncio.run(w.handle(b.snap()))
+    assert w.pending_entry is None and w.status()["rules"]["mode"] == "split"
+    orders = [c for c in sent if c["cmd"] != "watch"]
+    assert orders and all(c["req"].startswith("split-") for c in orders)
+    assert {c["cmd"] for c in orders} == {"modify"}
+    assert any(c.get("kind") == "limit" for c in orders)   # the TP corrections go out as limit modifies
+    res = asyncio.run(w.rules_action("disarm"))
+    assert res["ok"] and w.split.plan is None and w.status()["rules"]["state"] != "armed"
+
+
+def test_watcher_cancel_of_an_entry_carries_its_ids():
+    w, sent = watcher()
+    b = Broker()
+    e = {**entry(2), "sent_at": time.time()}
+    w.pending_entry = e
+    w.split.expect(e)
+    asyncio.run(w.handle(b.apply(enter_cmd(e))))
+    w.split.cfg = {**w.split.cfg, "entry_fill_s": -1}       # the 5 s are up
+    asyncio.run(w.handle(b.snap()))
+    cancels = [c for c in sent if c["cmd"] == "cancel"]
+    assert len(cancels) == 2 and all(c["entry_ids"] == ["e1", "e2"] for c in cancels)
+
+
+def test_watcher_manual_trade_still_goes_to_the_rule_book():
+    w, sent = watcher()
+    asyncio.run(w.handle({"status": "ok", "broker_id": "paper", "positions": [], "working": [], "fills": []}))
+    pos = {"id": "1", "symbol": SYM, "name": "x", "qty": 2, "side": "long", "avg": 4.0, "pl": None, "last": 4.0, "bid": 4.0}
+    asyncio.run(w.handle({"status": "ok", "broker_id": "paper", "positions": [pos], "working": [], "fills": []}))
+    assert w.status()["rules"]["state"] == "offered" and "mode" not in w.status()["rules"]

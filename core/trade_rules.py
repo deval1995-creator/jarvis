@@ -65,6 +65,7 @@ DEFAULTS = {
     "retry_s": 30.0,        # after a rejected order, wait this long before trying again
     "pt_fill_s": 15.0,      # a profit sale that hasn't shown as filled after this long has failed
     "entry_stop_pct": 0.15, # the entry ticket's default stop: 15% below the ask
+    "entry_fill_s": 5.0,    # entry orders not filled after this long are cancelled (split rules)
 }
 
 SIZES = (1, 2, 3)
@@ -131,8 +132,7 @@ class Plan:
         return up(self.avg * (1 + cfg["pt1" if n == 1 else "pt2"]), cfg["tick"])
 
     def runner(self, k: int | None = None) -> bool:
-        k = self.k if k is None else k
-        return (self.n0 == 2 and k == 1) or (self.n0 == 3 and k == 2)
+        return is_runner(self.n0, self.k if k is None else k)
 
 
 class RuleBook:
@@ -488,18 +488,10 @@ class RuleBook:
 
     def _stop_target(self, p: Plan, k: int | None = None) -> tuple[float, float]:
         """(where the stop should be, the lowest it may be) once `k` profit targets are taken."""
-        c = self.cfg
-        k = p.k if k is None else k
-        base = p.avg * (1 + c["lock"]) if (p.n0 == 3 and k >= 2) else p.avg + c["be_offset"]
-        want = base
-        if p.runner(k) and p.high >= p.avg * (1 + c["trail_start"]) - EPS:
-            gap = c["trail_tight"] if p.high >= p.avg * (1 + c["tight_after"]) - EPS else c["trail_wide"]
-            want = max(base, p.avg * (1 + c["lock"]), p.high * (1 - gap))
-        base_t = up(base, c["tick"])
-        return max(up(want, c["tick"]), base_t), base_t
+        return stop_target(p.avg, p.n0, p.k if k is None else k, p.high, self.cfg)
 
     def _trailing(self, p: Plan) -> bool:
-        return p.runner() and p.high >= p.avg * (1 + self.cfg["trail_start"]) - EPS
+        return trailing(p.avg, p.n0, p.k, p.high, self.cfg)
 
     def _single_long(self, snap: dict) -> dict | None:
         ps = snap.get("positions") or []
@@ -632,11 +624,38 @@ class RuleBook:
         return late
 
     def _ev(self, title: str, text: str, level: str = "info", speak: bool = True) -> dict:
-        return {"title": title, "text": text, "say": (text if speak else None), "level": level}
+        return event(title, text, level, speak)
 
     def _save(self) -> None:
         if self.store:
             self.store.save(asdict(self.plan) if self.plan else None)
+
+
+def is_runner(n0: int, k: int) -> bool:
+    """Is the one contract left the runner (all its profit targets taken)?"""
+    return (n0 == 2 and k == 1) or (n0 == 3 and k == 2)
+
+
+def stop_target(avg: float, n0: int, k: int, high: float, cfg: dict) -> tuple[float, float]:
+    """(where the stop should be, the lowest it may be) for `n0` contracts once `k` profit targets are taken:
+    break-even (entry + be_offset) after PT1, +10% after PT2, and the runner trails 10% below the highest bid
+    once that has reached +20%, never below +10%."""
+    base = avg * (1 + cfg["lock"]) if (n0 == 3 and k >= 2) else avg + cfg["be_offset"]
+    want = base
+    if is_runner(n0, k) and high >= avg * (1 + cfg["trail_start"]) - EPS:
+        gap = cfg["trail_tight"] if high >= avg * (1 + cfg["tight_after"]) - EPS else cfg["trail_wide"]
+        want = max(base, avg * (1 + cfg["lock"]), high * (1 - gap))
+    base_t = up(base, cfg["tick"])
+    return max(up(want, cfg["tick"]), base_t), base_t
+
+
+def trailing(avg: float, n0: int, k: int, high: float, cfg: dict) -> bool:
+    return is_runner(n0, k) and high >= avg * (1 + cfg["trail_start"]) - EPS
+
+
+def event(title: str, text: str, level: str = "info", speak: bool = True) -> dict:
+    """Something to show and (unless speak=False) say."""
+    return {"title": title, "text": text, "say": (text if speak else None), "level": level}
 
 
 def exit_dt(cfg: dict, now: float) -> datetime | None:
@@ -663,11 +682,12 @@ class SettingsStore:
 
     KEY = "trade_rules_plan"
 
-    def __init__(self, conn):
+    def __init__(self, conn, key: str | None = None):
         self.conn = conn
+        self.key = key or self.KEY
 
     def load(self) -> dict | None:
-        row = self.conn.execute("select value from settings where key = ?", (self.KEY,)).fetchone()
+        row = self.conn.execute("select value from settings where key = ?", (self.key,)).fetchone()
         try:
             return json.loads(row[0]) if row and row[0] != "null" else None
         except ValueError:
@@ -675,5 +695,5 @@ class SettingsStore:
 
     def save(self, plan: dict | None) -> None:
         self.conn.execute("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value",
-                          (self.KEY, json.dumps(plan)))
+                          (self.key, json.dumps(plan)))
         self.conn.commit()

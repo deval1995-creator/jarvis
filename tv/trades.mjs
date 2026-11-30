@@ -256,16 +256,24 @@ let current = null;          // the live connection to TradingView
 let pushNow = () => {};      // ask the watch loop for an immediate reading
 let queue = Promise.resolve();
 
+// One command on the page over connection `c`. EXEC's own answer (done, or refused by its checks before anything
+// was placed) comes back as is. Once the command has gone to the page, a failure with no answer (CDP dropped or
+// timed out, the page threw) is marked `unsure: true`: orders may have gone out, so an `enter` must not be read as
+// refused (the Core keeps watching for its fills).
+async function execOn(c, cmd, allowed) {
+  if (!c) return { ok: false, error: 'not connected to TradingView' };  // nothing was sent
+  try {
+    const r = await c.Runtime.evaluate({ expression: EXEC(cmd, allowed), returnByValue: true, awaitPromise: true, timeout: 15000 });
+    if (r.exceptionDetails) return { ok: false, unsure: true, error: String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split('\n')[0].slice(0, 300) };
+    const v = r.result && r.result.value;
+    if (!v || typeof v !== 'object') return { ok: false, unsure: true, error: 'no answer from TradingView' };
+    return v;
+  } catch (e) { return { ok: false, unsure: true, error: String((e && e.message) || e).slice(0, 300) }; }
+}
+
 function runCommand(cmd) {
   queue = queue.then(async () => {
-    const res = { type: 'result', req: cmd.req, ok: false };
-    try {
-      if (!current) throw new Error('not connected to TradingView');
-      const r = await current.Runtime.evaluate({ expression: EXEC(cmd, ALLOWED), returnByValue: true, awaitPromise: true, timeout: 15000 });
-      if (r.exceptionDetails) throw new Error(String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split('\n')[0]);
-      Object.assign(res, r.result.value || {});
-    } catch (e) { res.error = String(e.message || e).slice(0, 300); }
-    out(res);
+    out({ ...(await execOn(current, cmd, ALLOWED)), type: 'result', req: cmd.req });
     pushNow();
   });
 }

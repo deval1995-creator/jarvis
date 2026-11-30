@@ -15,6 +15,14 @@ const between = (start) => {
 };
 const EXEC = new Function('cmd', 'allowed', 'return `' + between('const EXEC = (cmd, allowed) => `') + '`;');
 const SNAPSHOT = between('const SNAPSHOT = `');
+// execOn(c, cmd, allowed): runs one command over CDP; read out as text and run with EXEC in scope.
+const fnText = (start) => {
+  const i = SRC.indexOf(start);
+  assert.ok(i >= 0, 'not found in trades.mjs: ' + start);
+  const rest = SRC.slice(i);
+  return rest.slice(0, rest.search(/\r?\n}\r?\n/) + 3);
+};
+const execOn = () => new Function('EXEC', fnText('async function execOn(') + '\nreturn execOn;')(EXEC);
 
 const SYM = 'OPRA:QQQ261130C656.0';
 
@@ -251,6 +259,35 @@ const tests = {
       assert.equal(r.ok, false, JSON.stringify(cmd));
     }
     assert.deepEqual(cancelled, ['e1']);
+  },
+
+  async transport_failure_on_enter_is_unsure() {
+    // the command went to the page but no answer came back (CDP dropped or timed out): it may have bought
+    const run = execOn();
+    const dropped = { Runtime: { evaluate: async () => { throw new Error('WebSocket is not open'); } } };
+    const r1 = await run(dropped, enter(), ['ibkr']);
+    assert.equal(r1.ok, false); assert.equal(r1.unsure, true); assert.match(r1.error, /WebSocket/);
+    const threw = { Runtime: { evaluate: async () => ({ exceptionDetails: { text: 'Uncaught', exception: { description: 'TypeError: x' } } }) } };
+    const r2 = await run(threw, enter(), ['ibkr']);
+    assert.equal(r2.ok, false); assert.equal(r2.unsure, true);
+    const empty = { Runtime: { evaluate: async () => ({ result: {} }) } };
+    assert.equal((await run(empty, enter(), ['ibkr'])).unsure, true);
+    // not connected at all: nothing went out, so it's a plain refusal
+    const r3 = await run(null, enter(), ['ibkr']);
+    assert.equal(r3.ok, false); assert.ok(!r3.unsure); assert.match(r3.error, /not connected/);
+  },
+
+  async refusal_by_the_page_is_not_unsure() {
+    // EXEC's own checks refuse before anything is placed: a plain refusal
+    const run = execOn();
+    const b = fakeBroker({ positions: [{ id: 'p', symbol: SYM, qty: 1, side: 1 }] });
+    const ctx = page(b);
+    const c = { Runtime: { evaluate: async ({ expression }) => ({ result: { value: plain(await vm.runInContext(expression, ctx)) } }) } };
+    const r = await run(c, enter(), ['ibkr']);
+    assert.equal(r.ok, false); assert.ok(!r.unsure); assert.match(r.error, /position/);
+    assert.equal(b.placed.length, 0);
+    const ok = await run({ Runtime: { evaluate: async ({ expression }) => ({ result: { value: plain(await vm.runInContext(expression, page(fakeBroker()))) } }) } }, enter(), ['ibkr']);
+    assert.equal(ok.ok, true); assert.ok(!ok.unsure);
   },
 
   async watch_adds_quotes_to_snapshot() {

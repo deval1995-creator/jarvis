@@ -918,3 +918,37 @@ def test_watcher_survives_rules_that_raise(caplog):
     pos = {"id": "1", "symbol": SYM, "name": "x", "qty": 2, "side": "long", "avg": 4.0, "pl": None, "last": 4.0, "bid": 4.0}
     asyncio.run(w.handle({**flat, "positions": [pos]}))
     assert w.status()["rules"]["state"] == "offered"
+
+
+# ---------- an entry whose answer was lost in transport ----------
+
+def test_an_unsure_entry_failure_is_kept_and_adopted_when_its_fills_show():
+    """CDP dropped after the buys went out: Node can't say, so Jarvis keeps watching instead of calling it refused."""
+    b = Broker()
+    sr = SplitRules(dict(CFG))
+    e = entry(2)
+    sr.expect(e)
+    b.apply(enter_cmd(e))                               # the orders did go out...
+    acts, ev = sr.result({"type": "result", "req": "enter-1", "ok": False, "unsure": True,
+                          "error": "WebSocket is not open"}, T0 + 1)   # ...but the answer is a transport failure
+    assert acts == [] and sr.entry is None and len(sr.lost) == 1
+    assert texts(ev) == ["Sir, I can't tell if the entry went in; I'm watching for its fills."]
+    assert not any("refused" in t for t in texts(ev))
+    b.fill_entries(at=T0 + 1)
+    ev, now = run(sr, b, T0 + 2)
+    assert sr.plan is not None and sr.lost == [] and [s["stop"] for s in stops(b)] == [2.27, 2.27]
+    assert b.rejected == [] and b.uncovered == []
+
+
+def test_a_plain_entry_refusal_is_still_dropped():
+    sr = SplitRules(dict(CFG))
+    sr.expect(entry(2))
+    acts, ev = sr.result({"type": "result", "req": "enter-1", "ok": False, "error": "already in a QQQ option position"}, T0)
+    assert sr.entry is None and sr.lost == [] and not sr.active()
+    assert texts(ev) == ["Entry refused: already in a QQQ option position."]
+
+
+def test_an_unsure_answer_for_an_entry_already_lost_keeps_it():
+    sr, b, res = given_up(2)
+    acts, ev = sr.result({"type": "result", "req": "enter-1", "ok": False, "unsure": True, "error": "timeout"}, T0 + 20)
+    assert len(sr.lost) == 1 and ev == []

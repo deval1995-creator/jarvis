@@ -507,6 +507,10 @@ class SplitRules:
     def _entry_result(self, e: dict, res: dict) -> tuple[list[dict], list[dict]]:
         ids = [str(i) if i else None for i in res.get("ids") or []]
         errors = [x for x in res.get("errors") or [] if x]
+        if not res.get("ok") and res.get("unsure"):  # no answer from the page: orders may have gone out
+            if e is not self.entry:  # already lost track of: keep watching for its fills
+                return [], []
+            return self._lose("Sir, I can't tell if the entry went in; I'm watching for its fills.")
         if not res.get("ok") or not any(ids):
             if e is self.entry:
                 self.entry = None

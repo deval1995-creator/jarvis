@@ -72,7 +72,7 @@ class AutoApproveIn(BaseModel):
 class TicketIn(BaseModel):
     side: str = Field(max_length=10)       # "call" | "put"
     qty: int                               # 2 or 3 (checked by the ticket)
-    stop_pct: float = 15                   # stop this % below the ask
+    stop_pct: float | None = None          # stop this % below the ask; None = the config's entry_stop_pct
 
 
 class ConfirmIn(BaseModel):

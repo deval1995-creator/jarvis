@@ -52,6 +52,17 @@ def test_preview_prices():
     assert two["pt2"] is None
 
 
+def test_stop_pct_defaults_to_the_config():
+    t = TicketDesk(CFG).preview("call", 3, None, snap(), NOW)
+    assert t["stop"] == up(2.64 * 0.85, 0.01) == 2.25
+    t = TicketDesk({**CFG, "entry_stop_pct": 0.12}).preview("call", 3, None, snap(), NOW)
+    assert t["stop"] == up(2.64 * 0.88, 0.01) == 2.33
+    w, _ = watcher({**CFG, "entry_stop_pct": 0.12})
+    assert w.status()["ticket"] == {"stop_pct_default": 12.0}
+    asyncio.run(w.handle(snap()))
+    assert asyncio.run(w.ticket("call", 2, None, now=NOW))["stop"] == 2.33
+
+
 def test_preview_put_uses_the_put():
     t = TicketDesk(CFG).preview("put", 2, 15, snap(), NOW)
     assert t["symbol"] == PUT and t["ask"] == 2.55
@@ -244,6 +255,9 @@ def test_api_ticket_routes_need_the_token(tmp_path):
         h = {"X-Jarvis-Token": "tk"}
         r = c.post("/api/trade_ticket", json={"side": "call", "qty": 2, "stop_pct": 15}, headers=h)
         assert r.status_code == 200 and "error" in r.json()  # no account reading yet
+        r = c.post("/api/trade_ticket", json={"side": "call", "qty": 2}, headers=h)  # stop % optional
+        assert r.status_code == 200 and "error" in r.json()
+        assert c.get("/api/position", headers=h).json()["ticket"] == {"stop_pct_default": 15.0}
         r = c.post("/api/trade_ticket/confirm", json={"token": "x"}, headers=h)
         assert r.status_code == 200 and r.json() == {"ok": False, "error": "ticket expired"}
     conn.close()

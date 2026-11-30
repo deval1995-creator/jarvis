@@ -301,6 +301,7 @@ class TradeWatcher:
             s = {"status": "stale", "text": STATUS_TEXT["stale"], "positions": []}
         s["updated"] = self.tracker.updated or None
         s["rules"] = self.rules.public()
+        s["ticket"] = {"stop_pct_default": self.desk.stop_pct_default()}  # pre-fills the HUD ticket's stop %
         return s
 
     async def handle(self, snap: dict) -> None:

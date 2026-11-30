@@ -58,8 +58,14 @@ class TicketDesk:
 
     # ---------- public ----------
 
+    def stop_pct_default(self) -> float:
+        """The ticket's default stop, in percent (config "entry_stop_pct", a fraction)."""
+        return round(self.cfg["entry_stop_pct"] * 100, 6)
+
     def preview(self, side, qty, stop_pct, snap: dict, now: float, pending: dict | None = None) -> dict:
         self.tickets.clear()  # one ticket at a time: a new preview voids the last
+        if stop_pct is None:
+            stop_pct = self.stop_pct_default()
         if side not in SIDES:
             return {"error": "Pick a call or a put."}
         if isinstance(qty, bool) or not isinstance(qty, int) or qty not in (2, 3):

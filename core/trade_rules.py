@@ -64,6 +64,7 @@ DEFAULTS = {
     "timeout_s": 8.0,       # an order action with no answer for this long has failed
     "retry_s": 30.0,        # after a rejected order, wait this long before trying again
     "pt_fill_s": 15.0,      # a profit sale that hasn't shown as filled after this long has failed
+    "entry_stop_pct": 0.15, # the entry ticket's default stop: 15% below the ask
 }
 
 SIZES = (1, 2, 3)

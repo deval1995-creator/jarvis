@@ -13,8 +13,8 @@
 // paper), only SELL orders against a LONG position he holds, never more than he holds, stops
 // and limits only (plus closing the position at market for the time exit). The one buy is `enter`
 // (sent only after he confirms the HUD ticket): 2 or 3 single-contract market orders on a QQQ
-// option, each with its own stop (and target), and only when he holds none of it and no buy is
-// working. Nothing else that buys, adds or reverses can pass. `watch` only streams quotes.
+// option expiring today, each with its own stop (and target), before 15:30 New York, and only
+// when he holds no QQQ option and no QQQ option buy is working. Nothing else that buys, adds or reverses can pass. `watch` only streams quotes.
 //
 //   node tv/trades.mjs            watch (the Core runs this and reads the lines)
 //   node tv/trades.mjs once       one snapshot, then exit
@@ -147,18 +147,29 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
   }
   const positions = await b.positions();
   if (cmd.cmd === 'enter') {  // the only BUY: 2-3 market orders of 1 contract, each with its own stop (and TP)
-    const okSymbol = /^OPRA:QQQ\\d{6}[CP]\\d+(\\.\\d+)?$/.test(String(cmd.symbol))
-      || (id.includes('paper') && typeof cmd.test_symbol === 'string' && cmd.test_symbol !== '' && cmd.symbol === cmd.test_symbol);
-    if (!okSymbol) return { ok: false, error: 'entries are for QQQ options only, not ' + cmd.symbol };
+    const test = id.includes('paper') && typeof cmd.test_symbol === 'string' && cmd.test_symbol !== '' ? cmd.test_symbol : null;
+    const opt = /^OPRA:QQQ(\\d{6})[CP]\\d+(\\.\\d+)?$/.exec(String(cmd.symbol));
+    if (!opt && !(test !== null && cmd.symbol === test)) return { ok: false, error: 'entries are for QQQ options only, not ' + cmd.symbol };
     if (cmd.side !== 1) return { ok: false, error: 'entries are long only' };
+    // today's expiry only (the paper test symbol has none), and never at or after 15:30 New York time
+    // or the earlier exit time Python sends on an early-close day
+    const now = Date.now();
+    const ny = {};
+    for (const p of new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: '2-digit', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(now))) ny[p.type] = p.value;
+    if (opt && opt[1] !== ny.year + ny.month + ny.day) return { ok: false, error: 'only an option expiring today can be entered' };
+    if (Number(ny.hour) * 60 + Number(ny.minute) >= 15 * 60 + 30) return { ok: false, error: 'too late to enter: past 15:30 New York' };
+    if (cmd.exit_by !== undefined && cmd.exit_by !== null && !(now < Number(cmd.exit_by))) return { ok: false, error: 'too late to enter: past the exit time' };
     const legs = cmd.legs;
     if (!Array.isArray(legs) || legs.length < 2 || legs.length > 3) return { ok: false, error: 'an entry is 2 or 3 contracts' };
     const price = (x) => typeof x === 'number' && isFinite(x) && x > 0;
     for (const l of legs) {
       if (!l || !price(l.stop) || !(l.tp === null || (price(l.tp) && l.tp > l.stop))) return { ok: false, error: 'bad stop or target' };
     }
-    if (positions.some((p) => p.symbol === cmd.symbol && p.qty)) return { ok: false, error: 'already in a position in ' + cmd.symbol };
-    if (orders.some((o) => o.symbol === cmd.symbol && o.side === 1 && (o.status === 6 || o.status === 4))) return { ok: false, error: 'a buy is already working on ' + cmd.symbol };
+    // one QQQ option trade at a time: any strike or expiry counts (and, on paper, the test symbol)
+    const family = (s) => /^OPRA:QQQ/.test(String(s)) || (test !== null && s === test);
+    if (positions.some((p) => family(p.symbol) && p.qty)) return { ok: false, error: 'already in a QQQ option position' };
+    if (orders.some((o) => family(o.symbol) && o.side === 1 && (o.status === 6 || o.status === 4))) return { ok: false, error: 'a QQQ option buy is already working' };
     const results = await Promise.all(legs.map(async (l) => {
       const pre = { symbol: cmd.symbol, side: 1, qty: 1, type: 2, duration: { type: 'DAY' }, stopLoss: l.stop };
       if (l.tp !== null) pre.takeProfit = l.tp;

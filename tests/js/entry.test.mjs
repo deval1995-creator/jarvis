@@ -34,10 +34,19 @@ function fakeBroker({ id = 'IBKR', positions = [], orders = [] } = {}) {
   return b;
 }
 
-function page(b) {
+const NOW = Date.parse('2026-11-30T15:00:00Z');  // 10:00 in New York (EST), the day SYM expires
+
+// A clock for the page: Date.now() and new Date() read `now` (other Date uses pass through).
+function fakeDate(now) {
+  class D extends Date { constructor(...a) { if (a.length) super(...a); else super(now); } }
+  D.now = () => now;
+  return D;
+}
+
+function page(b, now = NOW) {
   const window = { TradingViewApi: { trading: () => ({ _activeBroker: b, _positionService: { find: () => null } }) } };
   window.__jarvisTrades = { quotes: {}, subs: new Map(), timer: 0, ping() {} };  // as LISTEN leaves it
-  return vm.createContext({ window, setTimeout });
+  return vm.createContext({ window, setTimeout, Date: fakeDate(now) });
 }
 const exec = (ctx, cmd, allowed = ['ibkr', 'paper']) => vm.runInContext(EXEC(cmd, allowed), ctx);
 const snapshot = (ctx) => vm.runInContext(SNAPSHOT, ctx);
@@ -82,6 +91,57 @@ const tests = {
       const r = await exec(page(b), enter());
       assert.equal(r.ok, false); assert.match(r.error, /working/);
       assert.equal(b.placed.length, 0);
+    }
+  },
+
+  async enter_refuses_any_qqq_option_already_held_or_being_bought() {
+    const other = 'OPRA:QQQ261130P655.0';
+    const cases = [{ positions: [{ id: 'p', symbol: other, qty: 2, side: 1 }] },
+                   { orders: [{ id: 'o', symbol: other, side: 1, type: 2, qty: 1, status: 6 }] },
+                   { orders: [{ id: 'o', symbol: 'OPRA:QQQ261201C660.0', side: 1, type: 2, qty: 1, status: 4 }] }];
+    for (const c of cases) {
+      const b = fakeBroker(c);
+      const r = await exec(page(b), enter());
+      assert.equal(r.ok, false, JSON.stringify(c)); assert.match(r.error, /QQQ option/);
+      assert.equal(b.placed.length, 0);
+    }
+    const sol = 'COINBASE:SOLUSD';  // on paper the test symbol counts as the same trade
+    const b = fakeBroker({ id: 'Paper', positions: [{ id: 'p', symbol: sol, qty: 1, side: 1 }] });
+    const r = await exec(page(b), enter({ test_symbol: sol }));
+    assert.equal(r.ok, false); assert.equal(b.placed.length, 0);
+  },
+
+  async enter_refuses_any_expiry_but_today() {
+    for (const symbol of ['OPRA:QQQ261127C656.0', 'OPRA:QQQ261201C656.0']) {
+      const b = fakeBroker();
+      const r = await exec(page(b), enter({ symbol }));
+      assert.equal(r.ok, false, symbol); assert.match(r.error, /today/);
+      assert.equal(b.placed.length, 0);
+    }
+    // the day is New York's: 03:00 UTC on 1 Dec is still 30 Nov (22:00) there, so the expiry
+    // matches and only the 15:30 cutoff refuses
+    const b = fakeBroker();
+    const r = await exec(page(b, Date.parse('2026-12-01T03:00:00Z')), enter());
+    assert.equal(r.ok, false); assert.match(r.error, /15:30/);
+  },
+
+  async enter_refuses_from_1530_new_york() {
+    for (const [at, ok] of [['2026-11-30T20:29:00Z', true], ['2026-11-30T20:30:00Z', false], ['2026-11-30T20:45:00Z', false]]) {
+      const b = fakeBroker();
+      const r = plain(await exec(page(b, Date.parse(at)), enter()));
+      assert.equal(r.ok, ok, at); assert.equal(b.placed.length, ok ? 3 : 0, at);
+    }
+    const sol = 'COINBASE:SOLUSD';  // the paper test symbol has no expiry, but the clock still applies
+    const b = fakeBroker({ id: 'Paper' });
+    const r = await exec(page(b, Date.parse('2026-11-30T20:30:00Z')), enter({ symbol: sol, test_symbol: sol }));
+    assert.equal(r.ok, false); assert.equal(b.placed.length, 0);
+  },
+
+  async enter_refuses_at_or_after_exit_by() {
+    for (const [exit_by, ok] of [[NOW - 1, false], [NOW, false], [NOW + 60000, true], [null, true]]) {
+      const b = fakeBroker();
+      const r = plain(await exec(page(b), enter({ exit_by })));
+      assert.equal(r.ok, ok, String(exit_by)); assert.equal(b.placed.length, ok ? 3 : 0);
     }
   },
 

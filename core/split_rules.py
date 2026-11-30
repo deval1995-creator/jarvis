@@ -72,7 +72,7 @@ class SplitRules:
         self.inflight: dict[str, dict] = {}
         self.settle_until = 0.0
         self.backoff_until = 0.0
-        self.mismatch_since: float | None = None
+        self.mismatch_since: dict[str, float] = {}  # per check: when it first disagreed (see _grace)
         self.handover: str | None = None  # he took over: the trade watcher's stop guard takes this symbol
         self._req = itertools.count(1)
         self.restored: dict | None = store.load() if store else None
@@ -86,7 +86,8 @@ class SplitRules:
         """The entry Deval confirmed (TradeWatcher.pending_entry), or None to forget it (it wasn't sent)."""
         self.restored = None
         if entry:  # confirmed only with no QQQ option held and no buy working: earlier lost entries are over
-            self.lost = []
+            for rec in self.lost:
+                self._drop_lost(rec)
         self.entry = {**entry, "ids": None, "cancel_sent": False} if entry else None
         self._save()
 
@@ -109,6 +110,7 @@ class SplitRules:
             return [], []
         self.handover = self.plan.symbol
         self.plan = None
+        self._agree()
         self._save()
         return [], [event("Rules off", why)]
 
@@ -145,7 +147,8 @@ class SplitRules:
         today = datetime.fromtimestamp(now, ET).date()
         kept = [r for r in self.lost if datetime.fromtimestamp(r["sent_at"], ET).date() == today]
         if len(kept) != len(self.lost):
-            self.lost = kept
+            for rec in [r for r in self.lost if r not in kept]:
+                self._drop_lost(rec)
             self._save()
         for rec in list(self.lost):
             acts, events = self._resolve(rec, snap, now)
@@ -175,6 +178,7 @@ class SplitRules:
                                              what="cancel the unfilled entry order") for o in buys], now), []
             return [], []
         if not filled:
+            self._agree(f"lost:{rec['req']}")  # nothing to disagree about yet
             if rec is self.entry and late and held == 0:
                 how = "I cancelled it." if rec.get("cancel_sent") else "Nothing was bought."
                 return self._lose(f"No fill on the entry within {c['entry_fill_s']:g} seconds, sir. {how}", "No fill")
@@ -184,11 +188,12 @@ class SplitRules:
             return [], []
         if rec is not self.entry:  # lost track of: adopt only contracts that are provably this entry's own
             why, sure = self._not_its_own(rec, snap, filled, held)
-            if why and not sure and self._grace(now):  # the position or a fill row may just be late: wait a moment
+            key = f"lost:{rec['req']}"
+            if why and not sure and self._grace(key, now):  # the position or a fill row may just be late: wait a moment
                 return [], []
-            self.mismatch_since = None
+            self._agree(key)
             if why:
-                self.lost = [r for r in self.lost if r is not rec]
+                self._drop_lost(rec)
                 self._save()
                 if held <= 0:
                     return [], [event("Entry over", f"The entry I lost track of is over ({why}).", speak=False)]
@@ -288,7 +293,8 @@ class SplitRules:
         if rec is self.entry:
             self.entry = None
         else:
-            self.lost = [r for r in self.lost if r is not rec]
+            self._drop_lost(rec)
+        self._agree()  # a new plan starts with no timers running
         self._save()
         targets = []
         for leg in sorted(legs, key=lambda leg: RANK[leg["role"]]):
@@ -318,6 +324,7 @@ class SplitRules:
         if pos is None:  # closed: a sell left working on a flat position would open a short, so cancel it
             acts = [self._act("cancel", id=str(o["id"]), symbol=p.symbol, what="cancel a leftover order") for o in mine]
             self.plan = None
+            self._agree()
             self._save()
             return self._send(acts, now), [event("Rules done", "Trade closed. Rules off.", speak=False)]
         if sell_price(pos) is not None:
@@ -342,11 +349,12 @@ class SplitRules:
         # the position must match the brackets still open (TradingView shows fills and positions separately)
         q = float(pos["qty"])
         if pos["side"] != "long" or abs(q - len(live)) > EPS:
-            if pos["side"] == "long" and self._grace(now):
+            if pos["side"] == "long" and self._grace("position", now):
                 return [], events
             why = "you added to or changed the position" if pos["side"] != "long" or q > len(live) else \
                 "you sold part of the position yourself"
             return self._takeover(why, events)
+        self._agree("position")  # now, before any early return: a stale timer would cut the next lag's grace
         if c["time_exit"] and self._past_exit(now):
             return self._time_exit(mine, int(q), now, events)
         if now < self.backoff_until:  # an order was just refused: try again in a little while
@@ -369,13 +377,13 @@ class SplitRules:
         missing = [leg for leg in live if (leg["stop_id"] and leg["stop_id"] not in by_id)
                    or (leg["tp_id"] and leg["tp_id"] not in by_id)]
         if lingering or missing:  # a filled bracket's other half not cancelled yet, or a fill not shown yet
-            if self._grace(now):
+            if self._grace("orders", now):
                 return [], events
             if missing:
                 return self._takeover("you cancelled a stop or a target", events)
             return self._send([self._act("cancel", id=str(o["id"]), symbol=p.symbol, what="cancel a filled bracket's leftover")
                                for o in lingering], now), events
-        self.mismatch_since = None
+        self._agree("orders")
         bare = [leg for leg in live if leg["stop_id"] is None]
         if bare:  # a contract without a stop (its bracket stop never showed, or placing one was refused): never leave it
             price = min((leg["stop"] for leg in live if leg["stop"] is not None), default=None) or \
@@ -496,7 +504,7 @@ class SplitRules:
             if e is self.entry:
                 self.entry = None
             else:
-                self.lost = [r for r in self.lost if r is not e]
+                self._drop_lost(e)
             self._save()
             why = res.get("error") or (errors[0] if errors else "no order was placed")
             return [], [{"title": "Entry refused", "text": f"Entry refused: {why}.",
@@ -524,7 +532,7 @@ class SplitRules:
     def _takeover(self, why: str, events: list[dict] = ()) -> tuple[list[dict], list[dict]]:
         self.handover = self.plan.symbol
         self.plan = None
-        self.mismatch_since = None
+        self._agree()
         self.settle_until = 0.0
         self._save()
         return [], [*events, event("Rules off", f"Understood, sir: {why}. I've stepped back.", level="warn")]
@@ -536,11 +544,22 @@ class SplitRules:
         self._save()
         return [], [event(title, text, level="warn")]
 
-    def _grace(self, now: float) -> bool:
-        """TradingView updates positions, orders and fills separately: allow a moment for them to agree."""
-        if self.mismatch_since is None:
-            self.mismatch_since = now
-        return now - self.mismatch_since < self.cfg["settle_s"]
+    def _grace(self, key: str, now: float) -> bool:
+        """TradingView updates positions, orders and fills separately: allow a moment for them to agree. Each check
+        (`key`) has its own timer, running from when it first disagreed until _agree() sees it agree again."""
+        since = self.mismatch_since.setdefault(key, now)
+        return now - since < self.cfg["settle_s"]
+
+    def _agree(self, key: str | None = None) -> None:
+        """That check agrees (its timer stops); no key: every timer stops (the plan ended or a new one began)."""
+        if key is None:
+            self.mismatch_since.clear()
+        else:
+            self.mismatch_since.pop(key, None)
+
+    def _drop_lost(self, rec: dict) -> None:
+        self.lost = [r for r in self.lost if r is not rec]
+        self._agree(f"lost:{rec['req']}")
 
     @staticmethod
     def _pos(snap: dict, symbol: str) -> dict | None:

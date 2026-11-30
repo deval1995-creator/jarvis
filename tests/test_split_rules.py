@@ -771,3 +771,82 @@ def test_a_lost_entry_waits_out_a_lagging_position():
     b.fills.append(second)
     ev, now = run(sr, b, T0 + 31)
     assert sr.plan is not None and len(sr.plan.legs) == 2 and b.rejected == [] and b.uncovered == []
+
+
+# ---------- the grace timer for TradingView's lag ----------
+
+def lag(snap, qty):
+    """A reading where the position hasn't caught up with the fills yet."""
+    snap["positions"][0]["qty"] = qty
+    return snap
+
+
+def test_a_short_mismatch_during_a_backoff_does_not_spend_the_next_grace():
+    """A blip, then agreement while an order backoff holds the rules back; 20 s later PT1 fills and the position
+    lags one reading: that lag gets its own grace, not a timer left over from the blip."""
+    sr, b, ev, now = entered(3)
+    sr.backoff_until = now + 60                         # an order was refused a moment ago
+    now += 1
+    assert sr.step(lag(b.snap(), 2), now) == ([], [])   # a one-reading blip
+    now += 1
+    assert sr.step(b.snap(), now) == ([], [])           # agrees again (still in the backoff)
+    now += 20
+    [tp1, _] = tps(b)
+    b.move(tp1["limit"])                                # PT1 fills; the position shows 3 for one reading
+    acts, ev = sr.step(lag(b.snap(), 3), now)
+    assert sr.plan is not None and not any("stepped back" in t for t in texts(ev))
+    sr.backoff_until = 0
+    ev, now = run(sr, b, now)
+    assert sr.plan is not None and [s["stop"] for s in stops(b)] == [2.69, 2.69]
+    assert b.rejected == [] and b.uncovered == []
+
+
+def test_a_timer_left_by_an_ended_plan_never_cuts_a_lost_entrys_grace():
+    sr, b, ev, now = entered(3)
+    sr.step(lag(b.snap(), 2), now + 1)                  # a mismatch starts the grace...
+    b.qty = 0
+    b.orders.clear()
+    acts, ev = sr.step(b.snap(), now + 2)               # ...and the trade closes before it ends
+    assert sr.plan is None
+    e2 = {**entry(2, req="enter-2"), "sent_at": now + 100}
+    b2 = Broker()
+    sr.expect(e2)
+    b2.apply(enter_cmd(e2))                             # its answer never arrives
+    sr.step(b2.snap(), e2["sent_at"] + 14)
+    assert sr.entry is None and len(sr.lost) == 1
+    b2.fill_entries(at=e2["sent_at"] + 1)
+    held = b2.qty
+    b2.qty = 0                                          # the position lags its fills
+    acts, ev = sr.step(b2.snap(), e2["sent_at"] + 30)
+    assert acts == [] and sr.plan is None and sr.lost   # waits: a grace of its own
+    b2.qty = held
+    ev, now = run(sr, b2, e2["sent_at"] + 31)
+    assert sr.plan is not None and sr.lost == [] and [s["stop"] for s in stops(b2)] == [2.27, 2.27]
+
+
+def test_two_lost_entries_each_have_their_own_grace():
+    """One lost entry's contracts look closed (maybe a lag); another's are fine. The fine one must not keep
+    restarting the first one's grace: after the grace, the first is retired."""
+    sr, b, res = given_up(2)
+    sr.result(res, T0 + 20)
+    b.fill_entries()
+    b.qty = 0                                           # entry A: its fills, but nothing held
+    b.orders.clear()
+    sym2 = "OPRA:QQQ261130P650.0"
+    t = T0 + 300
+    rec_b = {**entry(1), "symbol": sym2, "qty": 1, "legs": [{"role": "runner", "tp": None, "stop": 1.70}],
+             "req": "enter-9", "sent_at": t - 2, "ids": ["x1"], "cancel_sent": False}
+    sr.lost.append(rec_b)                               # entry B: filled, its bracket stop not shown yet
+
+    def reading():
+        s = b.snap()
+        s["fills"].append({"id": "x1", "symbol": sym2, "side": "buy", "avg": 2.0, "type": "market", "qty": 1,
+                           "filled": 1, "time": (t - 1.5) * 1000})
+        s["positions"].append({"id": "2", "symbol": sym2, "name": "QQQ 650 Put", "qty": 1, "side": "long",
+                               "avg": 2.0, "pl": None, "last": 2.0, "bid": 2.0})
+        return s
+
+    for dt in (0, 2, 4, 6):
+        acts, ev = sr.step(reading(), t + dt)
+        assert acts == []
+    assert [r["req"] for r in sr.lost] == ["enter-9"] and sr.plan is None

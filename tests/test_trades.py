@@ -110,7 +110,7 @@ def test_watcher_broadcasts_and_announces(monkeypatch):
     assert tr.describe(w.status())["positions"][0]["since_et"]
 
 
-def test_entry_asks_to_arm_and_arming_sends_pt1():
+def test_entry_asks_to_arm_and_arming_sends_no_orders():
     from core.trade_rules import DEFAULTS, RuleBook
 
     said, lines = [], []
@@ -137,9 +137,7 @@ def test_entry_asks_to_arm_and_arming_sends_pt1():
     assert w.status()["rules"]["state"] == "offered"
     res = asyncio.run(w.rules_action("arm"))
     assert res["ok"] and w.status()["rules"]["state"] == "armed"
-    import json
-    cmd = json.loads(lines[0])
-    assert (cmd["cmd"], cmd["kind"], cmd["qty"], cmd["price"]) == ("place", "limit", 1, 4.54)
+    assert lines == []  # nothing rests beside his stop: IBKR would refuse it; PT1 is taken when the bid gets there
 
 
 def test_live_broker_is_not_asked_to_arm():
@@ -183,9 +181,10 @@ def test_rules_sale_is_not_also_announced_as_a_trim():
     asyncio.run(w.handle(paper(snap())))
     asyncio.run(w.handle(paper(snap([pos(qty=2)], [STOP]))))
     asyncio.run(w.rules_action("arm"))
-    w.rules.plan.pt_ids["1"] = "pt1"
+    plan = w.rules.plan
+    plan.pending, plan.phase, plan.sold_id, plan.stop_price = 1, "sell", "pt1", 4.15  # PT1 under way
     w.rules.inflight.clear()
     w.rules.settle_until = 0
     said.clear()
-    asyncio.run(w.handle(paper(snap([pos(qty=1)], [STOP], [{**fill(9, "sell", 1, "limit", 4.54), "id": "pt1"}]))))
+    asyncio.run(w.handle(paper(snap([pos(qty=1)], [STOP], [{**fill(9, "sell", 1, "market", 4.54), "id": "pt1"}]))))
     assert not any(t.startswith("Trimmed") for t in said) and any("PT1 sold" in t for t in said)

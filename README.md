@@ -105,7 +105,7 @@ sequenceDiagram
     H->>T: Arm (button or "yes")
     T->>R: arm(snapshot)
     loop every snapshot
-        R->>W: place / modify / cancel / close (sell side only)
+        R->>W: cut the stop by 1, then sell 1 at market / move the stop / close (sell side only)
         W->>TV: broker order call
         W-->>R: result
         R->>H: "PT1 sold, sir." / "Stop to break-even." / "Trailing…"
@@ -131,11 +131,15 @@ Safety rules:
 - **Brokers.** Orders go only to brokers on the allow-list, checked in both Python and Node. The
   repo default is TradingView Paper Trading. To allow more, list them in
   `%LOCALAPPDATA%\Jarvis\trade_rules.json`, for example `{"brokers": ["paper", "ibkr"]}`.
-- **Replacing a stop.** The new stop is placed first and the old one cancelled after, so a
-  rejected order never leaves you without a stop.
-- **Takeover.** If you change the position or the orders yourself, the rules step back and cancel
-  only their own profit orders. If you hold fewer contracts than your stop covers, they shrink the
-  stop to match.
+- **Never more sells than you hold.** IBKR rejects any sell order that, added to the ones already
+  working, could leave you short ("this account may not hold uncovered options positions"). So
+  there is exactly one stop, sized to your position, and no profit order rests beside it. When the
+  bid reaches a target, the stop is changed in one step (one contract fewer, raised to its next
+  level) and that contract is sold at market. Both Python and Node check the total before sending.
+- **Replacing a stop.** A stop the broker won't change (a bracket child) is cancelled and then
+  replaced, a gap of a fraction of a second. If the replacement is refused, the old stop is put back.
+- **Takeover.** If you change the position or the orders yourself, the rules step back. If you
+  hold fewer contracts than your stop covers, they shrink the stop to match.
 
 Every threshold lives in `core/trade_rules.py` (`DEFAULTS`) and can be overridden in the same
 JSON file.

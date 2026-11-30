@@ -136,14 +136,22 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
   const q = Number(cmd.qty);
   if (!(q > 0) || q > held + 1e-9) return { ok: false, error: 'quantity ' + cmd.qty + ' vs ' + held + ' held' };
   const px = Number(cmd.price);
+  // IBKR adds up every working sell order and rejects any that could leave him short, so never ask:
+  // sell orders (other than the one being changed) plus this one must fit in what he holds.
+  const sells = orders.filter((o) => o.symbol === cmd.symbol && o.side === -1 && o.status === 6);
+  const covered = (skip) => sells.filter((o) => String(o.id) !== String(skip))
+    .reduce((n, o) => n + Math.abs(Number(o.qty) - Number(o.filledQty || 0)), 0);
   if (cmd.cmd === 'place') {
-    if (cmd.kind !== 'limit' && cmd.kind !== 'stop') return { ok: false, error: 'only limit and stop orders' };
-    if (!(px > 0)) return { ok: false, error: 'bad price' };
+    if (!['limit', 'stop', 'market'].includes(cmd.kind)) return { ok: false, error: 'only limit, stop and market orders' };
+    if (cmd.kind !== 'market' && !(px > 0)) return { ok: false, error: 'bad price' };
+    if (covered() + q > held + 1e-9) return { ok: false, error: 'sell orders would add up to more than the ' + held + ' held' };
     const before = new Set(orders.map((o) => String(o.id)));
-    const pre = { symbol: cmd.symbol, side: -1, qty: q, type: cmd.kind === 'limit' ? 1 : 3, duration: { type: 'DAY' } };
-    if (cmd.kind === 'limit') pre.limitPrice = px; else pre.stopPrice = px;
+    const type = { limit: 1, market: 2, stop: 3 }[cmd.kind];
+    const pre = { symbol: cmd.symbol, side: -1, qty: q, type, duration: { type: 'DAY' } };
+    if (cmd.kind === 'limit') pre.limitPrice = px;
+    if (cmd.kind === 'stop') pre.stopPrice = px;
     const r = await b.placeOrder(pre);
-    if (r === false) return { ok: false, error: 'rejected' };
+    if (r === false) return { ok: false, error: 'rejected by the broker' };
     let oid = r && (r.orderId || r.id);
     for (let i = 0; !oid && i < 30; i++) {  // find the new order if the broker didn't say
       await new Promise((res) => setTimeout(res, 100));
@@ -157,10 +165,12 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
     if (!o || o.status !== 6) return { ok: false, error: 'stop order not working' };
     if (o.symbol !== cmd.symbol || o.side !== -1 || (o.type !== 3 && o.type !== 4)) return { ok: false, error: 'only my sell stops can be modified' };
     if (!(px > 0)) return { ok: false, error: 'bad price' };
+    if (covered(o.id) + q > held + 1e-9) return { ok: false, error: 'sell orders would add up to more than the ' + held + ' held' };
     const r = await b.modifyOrder({ ...o, qty: q, stopPrice: px });
-    return { ok: r !== false, id: String(o.id) };
+    return r === false ? { ok: false, error: 'rejected by the broker' } : { ok: true, id: String(o.id) };
   }
   if (cmd.cmd === 'close') {
+    if (covered() > 1e-9) return { ok: false, error: 'a stop is still working; cancel it first' };
     const r = await b.closePosition(pos.id, q < held ? q : undefined);
     return { ok: r !== false };
   }

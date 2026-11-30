@@ -130,7 +130,7 @@ TRADES = {
          "detail": "Entry, contracts, highest bid, its own order ids. Survives a restart. Steps back if you take over."},
         {"id": "steps", "lane": "rules", "row": 2, "label": "Exit steps", "sub": "PT1 · BE · PT2 · trail · 15:30",
          "detail": "PT1 +10% sells 1, stop to entry + 0.03; PT2 +20% sells 1, runner locked at +10%; trail 10% below "
-                   "the highest bid; out at market 30 min before the close. New stop placed before the old is cancelled."},
+                   "the highest bid; out at market 30 min before the close. One stop, sized to the position; no resting profit orders."},
         {"id": "hud", "lane": "you", "row": 0, "label": "HUD panel", "sub": "live numbers",
          "detail": "The Position panel on the HUD, matching TradingView tick for tick."},
         {"id": "yes", "lane": "you", "row": 1, "label": "Arm / disarm", "sub": "button or \"yes\"",

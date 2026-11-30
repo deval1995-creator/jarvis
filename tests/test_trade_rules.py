@@ -1,4 +1,8 @@
-"""The trade rules against a simulated broker: every action is applied the way TradingView would."""
+"""The trade rules against a simulated broker: every action is applied the way TradingView would.
+
+The simulated broker enforces IBKR's rule from Mon 30 Nov 2026: working sell orders may never add
+up to more than the position ("THIS ACCOUNT MAY NOT HOLD UNCOVERED OPTIONS POSITIONS").
+"""
 from datetime import datetime
 
 from core import trade_rules as tr
@@ -6,10 +10,11 @@ from core.scheduler import ET
 
 SYM = "OPRA:QQQ261130P640.0"
 T0 = datetime(2026, 11, 30, 10, 0, tzinfo=ET).timestamp()  # a Monday, 10:00 ET
+UNCOVERED = "THIS ACCOUNT MAY NOT HOLD UNCOVERED OPTIONS POSITIONS"
 
 
 class Broker:
-    """A tiny paper broker: one long position, working orders, fills, a price."""
+    """A tiny IBKR-like broker: one long position, working orders, fills, a price."""
 
     def __init__(self, qty, avg=4.00, stop=3.20, broker_id="paper"):
         self.qty, self.avg, self.last = qty, avg, avg
@@ -18,10 +23,12 @@ class Broker:
         self.orders = {}  # id -> order
         self.fills = []
         self.n = 0
+        self.rejected = []  # every order the broker refused, with why
         if stop is not None:
             self._new("stop", qty, stop, parent="entry")
-        self.reject_modify = False
-        self.reject_stops = False
+        self.reject_modify = False   # e.g. a bracket child that can't be changed
+        self.reject_stops = 0        # refuse the next N new stops
+        self.reject_market = 0       # refuse the next N market orders
 
     def _new(self, kind, qty, price, parent=None):
         self.n += 1
@@ -36,22 +43,46 @@ class Broker:
         return {"status": "ok", "broker": "Paper Trading", "broker_id": self.broker_id, "positions": pos,
                 "working": [dict(o) for o in self.orders.values()], "fills": list(self.fills)}
 
+    def _covered(self, skip=None):
+        return sum(o["qty"] for oid, o in self.orders.items() if oid != skip)
+
+    def _refuse(self, r, why):
+        self.rejected.append(why)
+        return {**r, "ok": False, "error": why}
+
     def apply(self, a):
-        """Run an action like tv/trades.mjs would and return its result line."""
+        """Run an action like tv/trades.mjs and IBKR would, and return its result line."""
         r = {"type": "result", "req": a["req"], "ok": True}
         if a["cmd"] == "place":
             assert a["qty"] <= self.qty, "never sell more than is held"
-            if self.reject_stops and a["kind"] == "stop":
-                return {**r, "ok": False, "error": "order rejected by IBKR"}
-            r["id"] = self._new(a["kind"], a["qty"], a["price"])
+            if self._covered() + a["qty"] > self.qty:
+                return self._refuse(r, UNCOVERED)
+            if a["kind"] == "stop" and self.reject_stops:
+                self.reject_stops -= 1
+                return self._refuse(r, "stop refused")
+            if a["kind"] == "market":
+                if self.reject_market:
+                    self.reject_market -= 1
+                    return self._refuse(r, "market refused")
+                self.n += 1
+                r["id"] = f"o{self.n}"
+                self.qty -= a["qty"]
+                self.fills.append({"id": r["id"], "symbol": SYM, "side": "sell", "avg": self.bid, "type": "market"})
+            else:
+                r["id"] = self._new(a["kind"], a["qty"], a["price"])
         elif a["cmd"] == "modify":
             assert self.orders[a["id"]]["type"] == "stop"
             if self.reject_modify:
-                return {**r, "ok": False, "error": "bracket child can't be resized"}
+                return self._refuse(r, "bracket child can't be changed")
+            if self._covered(skip=a["id"]) + a["qty"] > self.qty:
+                return self._refuse(r, UNCOVERED)
             self.orders[a["id"]].update(qty=a["qty"], stop=a["price"])
+            r["id"] = a["id"]
         elif a["cmd"] == "cancel":
             self.orders.pop(a["id"], None)
         elif a["cmd"] == "close":
+            if self._covered():
+                return self._refuse(r, UNCOVERED)
             self.fill_market(self.qty)
         return r
 
@@ -113,20 +144,33 @@ def stops(b):
     return [o for o in b.orders.values() if o["type"] == "stop"]
 
 
+def test_arming_sends_nothing_and_keeps_his_bracket_stop():
+    """Monday's failure: arming placed a second stop and a PT1 limit beside his bracket stop; IBKR refused both."""
+    b = Broker(2, avg=3.84, stop=3.61, broker_id="IBKR")
+    book = tr.RuleBook({**tr.DEFAULTS, "brokers": ["ibkr"]})
+    book.step(b.snap(), T0)
+    acts, events, err = book.arm(T0)
+    assert err is None and acts == []
+    assert texts(events) == ["Armed, sir. PT1 at 4.23, then I trail the runner."]
+    [s] = stops(b)
+    assert (s["qty"], s["stop"], s["parent"]) == (2, 3.61, "entry")
+    assert b.rejected == []
+
+
 def test_three_contracts_full_run():
     book, b, ev, now = armed(3)
-    assert "PT1 waiting at 4.40." in texts(ev)
-    b.move(4.40)                                    # PT1 fills
+    assert not [o for o in b.orders.values() if o["type"] == "limit"]   # no resting profit orders
+    b.move(4.40)                                    # PT1 reached
     ev, now = run(book, b, now)
     assert b.qty == 2
     [s] = stops(b)
-    assert (s["qty"], s["stop"]) == (2, 4.03)       # break-even + 0.03 on the rest
-    assert "PT1 sold, sir. 1 at 4.40." in texts(ev) and "PT2 waiting at 4.80." in texts(ev)
-    assert "Stop to break-even: 4.03." in texts(ev)
-    b.move(4.80)                                    # PT2 fills (+20%)
+    assert (s["qty"], s["stop"]) == (2, 4.03)       # break-even + 0.03 on the rest, same stop changed
+    assert texts(ev) == ["PT1 sold, sir. 1 at 4.40. Stop to break-even: 4.03. PT2 at 4.80 next."]
+    b.move(4.80)                                    # PT2 reached (+20%)
     ev, now = run(book, b, now)
     [s] = stops(b)
     assert b.qty == 1 and (s["qty"], s["stop"]) == (1, 4.40)  # runner locked at +10%
+    assert texts(ev) == ["PT2 sold, sir. 1 at 4.80. Runner locked at 4.40."]
     for px in (5.30, 5.60, 6.20):                   # runs: stop 10% below the highest bid
         b.move(px)
         ev, now = run(book, b, now)
@@ -134,6 +178,20 @@ def test_three_contracts_full_run():
     b.move(5.58)                                    # trailing stop hit
     ev, now = run(book, b, now)
     assert b.qty == 0 and not b.orders and book.plan is None
+    assert b.rejected == []                         # IBKR never had a reason to refuse anything
+
+
+def test_stop_never_covers_less_than_needed_while_taking_profit():
+    """Between cutting the stop and the sale, sells add up to exactly the position, never more."""
+    book, b, ev, now = armed(2)
+    b.move(4.40)
+    acts, _ = book.step(b.snap(), now + 5)
+    [cut] = acts
+    assert (cut["cmd"], cut["qty"], cut["price"]) == ("modify", 1, 4.03)
+    more, _ = book.result(b.apply(cut), now + 5)
+    [sale] = more
+    assert (sale["cmd"], sale["kind"], sale["qty"]) == ("place", "market", 1)
+    assert stops(b)[0]["qty"] + 1 == b.qty         # stop on 1 + the sale of 1 = the 2 held
 
 
 def test_two_contracts_runner_trails_with_a_floor():
@@ -156,23 +214,52 @@ def test_two_contracts_runner_trails_with_a_floor():
     b.move(5.40)                                    # never moves down
     ev, now = run(book, b, now)
     assert stops(b)[0]["stop"] == 5.04
+    assert b.rejected == []
 
 
-def test_stop_out_before_pt1_cancels_my_profit_order():
+def test_stop_out_before_pt1():
     book, b, ev, now = armed(3)
     b.move(3.20)
     ev, now = run(book, b, now)
     assert b.qty == 0 and not b.orders and book.plan is None
 
 
-def test_bracket_that_cant_be_resized_is_replaced():
+def test_bracket_that_cant_be_changed_is_cancelled_then_replaced():
     book, b, ev, now = armed(2)
     b.reject_modify = True
     b.move(4.40)
     ev, now = run(book, b, now)
     [s] = stops(b)
-    assert (s["qty"], s["stop"], s["parent"]) == (1, 4.03, None)
-    assert "Stop to break-even: 4.03." in texts(ev)
+    assert (s["qty"], s["stop"], s["parent"]) == (1, 4.03, None) and b.qty == 1
+    assert texts(ev) == ["PT1 sold, sir. 1 at 4.40. Stop to break-even: 4.03."]
+    assert b.rejected == ["bracket child can't be changed"]
+
+
+def test_replacement_refused_puts_his_stop_back():
+    book, b, ev, now = armed(2)
+    b.reject_modify = True
+    b.reject_stops = 1                              # the new stop is refused once, after the old was cancelled
+    b.move(4.40)
+    ev, now = run(book, b, now)
+    [s] = stops(b)
+    assert (s["qty"], s["stop"]) == (2, 3.20) and b.qty == 2   # protected again, nothing sold
+    assert any("Putting your stop back at 3.20" in t for t in texts(ev))
+    assert book.plan.pending is None
+    ev, now = run(book, b, now + 30)                # after the pause it tries again and it works
+    [s] = stops(b)
+    assert (s["qty"], s["stop"]) == (1, 4.03) and b.qty == 1
+
+
+def test_market_sale_refused_widens_the_stop_back():
+    book, b, ev, now = armed(2)
+    b.reject_market = 1
+    b.move(4.40)
+    ev, now = run(book, b, now)
+    [s] = stops(b)
+    assert b.qty == 2 and s["qty"] == 2            # the stop covers everything again
+    assert any("couldn't sell PT1" in t and "Stop back on all 2" in t for t in texts(ev))
+    ev, now = run(book, b, now + 30)                # tries again
+    assert b.qty == 1 and stops(b)[0]["qty"] == 1
 
 
 def test_moving_the_stop_yourself_hands_over():
@@ -182,28 +269,35 @@ def test_moving_the_stop_yourself_hands_over():
     [s] = stops(b)
     s["stop"] = 3.90                                # Deval drags the stop
     ev, now = run(book, b, now)
-    assert book.plan is None and "Understood, sir: you moved the stop. I've stepped back. Profit orders cancelled." in texts(ev)
-    assert not [o for o in b.orders.values() if o["type"] == "limit"]  # my PT2 cancelled
+    assert book.plan is None and "Understood, sir: you moved the stop. I've stepped back." in texts(ev)
     assert stops(b)[0]["stop"] == 3.90              # his stop left alone
+
+
+def test_his_own_sell_order_hands_over():
+    book, b, ev, now = armed(2)
+    stops(b)[0]["qty"] = 1                          # he shrinks his stop and places his own target
+    b._new("limit", 1, 4.60)
+    ev, now = run(book, b, now)
+    assert book.plan is None and any("you placed your own sell order" in t for t in texts(ev))
 
 
 def test_selling_yourself_hands_over_after_a_moment():
     book, b, ev, now = armed(3)
-    b.fill_market(1)                                # Deval sells 1 himself; PT1 still working
+    b.fill_market(1)                                # Deval sells 1 himself
     a, e = book.step(b.snap(), now + 10)
     assert book.plan is not None                    # waits for TradingView to catch up
     a, e = book.step(b.snap(), now + 14)
     assert book.plan is None and "sold part" in e[0]["text"]
-    assert a and a[0]["cmd"] == "cancel"
 
 
-def test_time_exit_closes_and_tidies():
+def test_time_exit_cancels_the_stop_then_closes():
     book, b, ev, now = armed(2)
     late = datetime(2026, 11, 30, 15, 30, 1, tzinfo=ET).timestamp()
     acts, ev = book.step(b.snap(), late)
-    assert acts[0]["cmd"] == "close"
+    assert [a["cmd"] for a in acts] == ["cancel"]   # IBKR won't take the sale while the stop covers it
     ev, now = run(book, b, late, acts, ev)
     assert b.qty == 0 and not b.orders and book.plan is None
+    assert any("Closed you out at market" in t for t in texts(ev)) and b.rejected == []
 
 
 def test_half_day_exit_is_30_minutes_before_the_early_close():
@@ -230,10 +324,9 @@ def test_only_one_to_three_long_contracts_are_offered():
 
 def test_one_contract_only_gets_the_time_exit():
     book, b, ev, now = armed(1)
-    assert [o for o in b.orders.values() if o["type"] == "limit"] == []
     b.move(4.80)
     ev, now = run(book, b, now)
-    assert stops(b)[0]["stop"] == 3.20              # his stop, untouched
+    assert b.qty == 1 and stops(b)[0]["stop"] == 3.20   # his stop, untouched, nothing sold
 
 
 def test_restart_mid_trade_carries_on():
@@ -247,9 +340,23 @@ def test_restart_mid_trade_carries_on():
     book.step(b.snap(), T0)
     acts, events, _ = book.arm(T0)
     run(book, b, T0, acts, events)
+    b.move(4.40)
+    run(book, b, T0 + 10)
     again = tr.RuleBook(dict(tr.DEFAULTS), store=mem)
-    again.step(b.snap(), T0 + 30)
-    assert again.plan and again.plan.pt_ids.get("1")
+    again.step(b.snap(), T0 + 60)
+    assert again.plan and again.plan.k == 1 and again.plan.stop_price == 4.03
+
+
+def test_restart_with_an_old_saved_plan():
+    """Plans saved before this change had resting-order fields; they still load."""
+    class Mem:
+        v = {"symbol": SYM, "name": "x", "n0": 2, "avg": 4.0, "broker": "paper", "armed_at": T0, "k": 0, "high": 4.0,
+             "pt_ids": {"1": "o9"}, "stop_id": "o1", "stop_price": 3.2, "closing": False, "swapped": True, "swap_done": False}
+        def load(self): return self.v
+        def save(self, v): self.v = v
+    book = tr.RuleBook(dict(tr.DEFAULTS), store=Mem())
+    book.step(Broker(2).snap(), T0)
+    assert book.plan and book.plan.n0 == 2
 
 
 def test_no_arming_after_the_time_exit():
@@ -261,17 +368,6 @@ def test_no_arming_after_the_time_exit():
     assert acts == [] and "15:30" in err
 
 
-def test_bracket_stop_becomes_standalone_when_armed():
-    book, b, ev, now = armed(3)
-    [s] = stops(b)
-    assert (s["qty"], s["stop"], s["parent"]) == (3, 3.20, None)   # same stop, no longer tied to the entry
-    assert any("standalone" in t for t in texts(ev))
-    b.move(4.40)                                                     # PT1: now a plain move, no cancel/replace
-    ev, now = run(book, b, now)
-    [s2] = stops(b)
-    assert s2["id"] == s["id"] and (s2["qty"], s2["stop"]) == (2, 4.03)
-
-
 def test_stop_moved_by_him_before_pt1_is_followed_not_a_takeover():
     book, b, ev, now = armed(2)
     stops(b)[0]["stop"] = 3.50                                       # he tightens it before PT1
@@ -281,7 +377,7 @@ def test_stop_moved_by_him_before_pt1_is_followed_not_a_takeover():
     assert book.plan is not None and stops(b)[0]["stop"] == 4.03
 
 
-def test_tonights_takeover_stop_shrinks_then_is_cancelled_when_flat():
+def test_takeover_stop_shrinks_then_is_cancelled_when_flat():
     """3 SOL, PT1 sold, then he market-sold 1.9999 himself: his stop for 2 would have opened a short."""
     book, b, ev, now = armed(3)
     b.move(4.40)
@@ -299,7 +395,7 @@ def test_tonights_takeover_stop_shrinks_then_is_cancelled_when_flat():
     assert book.guard is None
 
 
-def test_stop_shrink_falls_back_to_replace():
+def test_stop_shrink_falls_back_to_cancel_and_replace():
     book, b, ev, now = armed(2)
     b.move(4.40)
     ev, now = run(book, b, now)
@@ -334,27 +430,8 @@ def test_trail_follows_the_bid_not_a_spike_print():
     assert stops(b)[0]["stop"] == 4.86 and book.plan.high == 5.40
 
 
-def test_rejected_swap_keeps_his_original_stop():
-    b = Broker(3)
-    b.reject_stops = True                            # IBKR refuses Jarvis's standalone stop
-    book = tr.RuleBook(dict(tr.DEFAULTS))
-    book.step(b.snap(), T0)
-    acts, events, _ = book.arm(T0)
-    ev, now = run(book, b, T0, acts, events)
-    [s] = stops(b)
-    assert s["parent"] == "entry" and s["stop"] == 3.20  # never left without a stop
-    assert any("Your original stop is still working" in t for t in texts(ev))
-
-
-def test_rejected_replacement_at_pt1_keeps_the_old_stop():
+def test_pt_waits_for_the_bid_not_the_last_print():
     book, b, ev, now = armed(2)
-    b.reject_modify = True
-    b.reject_stops = True
-    b.move(4.40)
+    b.last = 4.50                                    # a print at the ask; the bid is still 4.00
     ev, now = run(book, b, now)
-    assert len(stops(b)) == 1 and stops(b)[0]["stop"] == 3.20  # still protected (oversized, but there)
-    assert any("Your original stop is still working" in t for t in texts(ev))
-    b.reject_stops = False                           # 30 s later it tries again, and it works
-    ev, now = run(book, b, now + 30)
-    [s] = stops(b)
-    assert (s["qty"], s["stop"]) == (1, 4.03)
+    assert b.qty == 2 and book.plan.k == 0

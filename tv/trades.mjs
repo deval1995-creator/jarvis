@@ -153,13 +153,14 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
     const opt = /^OPRA:QQQ(\\d{6})[CP]\\d+(\\.\\d+)?$/.exec(String(cmd.symbol));
     if (!opt && !(test !== null && cmd.symbol === test)) return { ok: false, error: 'entries are for QQQ options only, not ' + cmd.symbol };
     if (cmd.side !== 1) return { ok: false, error: 'entries are long only' };
-    // today's expiry only (the paper test symbol has none), and never at or after 15:30 New York time
+    // today's expiry only (the paper test symbol has none), never before 09:30 and never at or after 15:30 New York time
     // or the earlier exit time Python sends on an early-close day
     const now = Date.now();
     const ny = {};
     for (const p of new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: '2-digit', month: '2-digit',
       day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(now))) ny[p.type] = p.value;
     if (opt && opt[1] !== ny.year + ny.month + ny.day) return { ok: false, error: 'only an option expiring today can be entered' };
+    if (Number(ny.hour) * 60 + Number(ny.minute) < 9 * 60 + 30) return { ok: false, error: 'too early to enter: before 09:30 New York' };
     if (Number(ny.hour) * 60 + Number(ny.minute) >= 15 * 60 + 30) return { ok: false, error: 'too late to enter: past 15:30 New York' };
     if (cmd.exit_by !== undefined && cmd.exit_by !== null && !(now < Number(cmd.exit_by))) return { ok: false, error: 'too late to enter: past the exit time' };
     const legs = cmd.legs;

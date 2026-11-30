@@ -137,6 +137,19 @@ const tests = {
     assert.equal(r.ok, false); assert.equal(b.placed.length, 0);
   },
 
+  async enter_refuses_before_0930_new_york() {
+    for (const [at, ok] of [['2026-11-30T14:29:00Z', false], ['2026-11-30T14:30:00Z', true]]) {
+      const b = fakeBroker();
+      const r = plain(await exec(page(b, Date.parse(at)), enter()));
+      assert.equal(r.ok, ok, at); assert.equal(b.placed.length, ok ? 3 : 0, at);
+      if (!ok) assert.match(r.error, /09:30/);
+    }
+    const sol = 'COINBASE:SOLUSD';  // the paper test symbol has no expiry, but the clock still applies
+    const b = fakeBroker({ id: 'Paper' });
+    const r = await exec(page(b, Date.parse('2026-11-30T14:29:00Z')), enter({ symbol: sol, test_symbol: sol }));
+    assert.equal(r.ok, false); assert.equal(b.placed.length, 0);
+  },
+
   async enter_refuses_at_or_after_exit_by() {
     for (const [exit_by, ok] of [[NOW - 1, false], [NOW, false], [NOW + 60000, true], [null, true]]) {
       const b = fakeBroker();

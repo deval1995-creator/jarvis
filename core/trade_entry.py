@@ -10,7 +10,8 @@ A preview hands back a single-use token that lasts 10 s and is bound to that pre
 contracts, stop). Confirm re-checks every rule against the latest reading, then builds the
 `enter` command for tv/trades.mjs: one market order per contract, each with its own stop, the
 first with PT1 as its take-profit, the second (of 3) with PT2, the last (the runner) stop only.
-tv/trades.mjs checks the same rules again before it places anything.
+Everything is checked here in Python. tv/trades.mjs re-checks all of it before it places
+anything, except the confirm token: only Python sees the HUD, so the token is checked here alone.
 
 Refused unless: the account can be seen (a fresh reading), the broker is allowed, it's a market
 day between 09:30 ET and the time exit, there is no QQQ option position and no entry working.

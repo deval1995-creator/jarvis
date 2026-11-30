@@ -173,9 +173,10 @@ What Jarvis does:
   above ("Shall I arm the rules?", software profit targets).
 
 The rule change and its fences. Until now Jarvis only sold. Now it can buy, but only when all of
-these hold. Python checks them, and Node checks them again before sending:
+these hold. Python checks all of them. Node checks them again before sending, except the confirm
+token, which only Python can see (Node never sees the HUD):
 
-- You clicked **Confirm** on the HUD within the last 10 s. The token is single-use.
+- You clicked **Confirm** on the HUD within 10 s of the card appearing. The token is single-use.
 - QQQ options, today's expiry, 2 or 3 contracts, long only.
 - Between 09:30 and the exit time.
 - No other QQQ option position and no working entry order.

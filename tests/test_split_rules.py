@@ -689,7 +689,9 @@ def test_a_lost_entry_that_closed_never_adopts_his_later_trade():
         b.fill_entries()                                # its fills, during the outage...
         b.qty = 0
         b.orders.clear()                                # ...and stopped out before Jarvis saw a reading
-        acts, ev = sr.step(b.snap(), T0 + 300)          # flat, with the entry's fills: it's over
+        acts, ev = sr.step(b.snap(), T0 + 300)          # flat with the entry's fills: maybe just a lagging position...
+        assert acts == [] and sr.plan is None and sr.lost
+        acts, ev = sr.step(b.snap(), T0 + 305)          # ...still flat after the grace: it's over
         assert acts == [] and sr.plan is None and sr.lost == []
         his_buy(b)
         acts, ev = sr.step(b.snap(), T0 + 1810)
@@ -735,3 +737,35 @@ def test_watcher_offers_the_rules_for_his_trade_after_a_lost_entry():
     asyncio.run(w.handle(b.snap()))
     assert w.split.plan is None and w.status()["rules"]["state"] == "offered"
     assert not [c for c in sent if c["cmd"] != "watch"]
+
+
+def test_a_lost_entry_retires_at_once_when_a_sale_shows_it_closed():
+    sr, b, res = given_up(2)
+    sr.result(res, T0 + 20)
+    b.fill_entries()
+    b.move(2.25)                                        # its stops fill: the sells show
+    acts, ev = sr.step(b.snap(), T0 + 300)
+    assert acts == [] and sr.plan is None and sr.lost == []
+
+
+def test_a_lost_entry_waits_out_a_lagging_position():
+    """TradingView shows the entry's fills before the position (or the position before all its fills)."""
+    sr, b, res = given_up(2)
+    sr.result(res, T0 + 20)
+    b.fill_entries()
+    held = b.qty
+    b.qty = 0                                           # the position hasn't caught up yet
+    acts, ev = sr.step(b.snap(), T0 + 30)
+    assert acts == [] and sr.plan is None and sr.lost
+    b.qty = held                                        # the next reading agrees
+    ev, now = run(sr, b, T0 + 31)
+    assert sr.plan is not None and sr.lost == [] and [s["stop"] for s in stops(b)] == [2.27, 2.27]
+    sr, b, res = given_up(2)
+    sr.result(res, T0 + 20)
+    b.fill_entries()
+    second = b.fills.pop()                              # one fill row hasn't shown yet: 2 held, 1 seen
+    acts, ev = sr.step(b.snap(), T0 + 30)
+    assert acts == [] and sr.plan is None and sr.lost
+    b.fills.append(second)
+    ev, now = run(sr, b, T0 + 31)
+    assert sr.plan is not None and len(sr.plan.legs) == 2 and b.rejected == [] and b.uncovered == []

@@ -182,7 +182,10 @@ class SplitRules:
                                   "I'll manage.")
             return [], []
         if rec is not self.entry:  # lost track of: adopt only contracts that are provably this entry's own
-            why = self._not_its_own(rec, snap, filled, held)
+            why, sure = self._not_its_own(rec, snap, filled, held)
+            if why and not sure and self._grace(now):  # the position or a fill row may just be late: wait a moment
+                return [], []
+            self.mismatch_since = None
             if why:
                 self.lost = [r for r in self.lost if r is not rec]
                 self._save()
@@ -208,12 +211,9 @@ class SplitRules:
         return [str(f["id"]) for f in buys if f.get("time") is not None and since <= f["time"] <= until][:len(rec["legs"])]
 
     @staticmethod
-    def _not_its_own(rec: dict, snap: dict, filled: list[str], held: float) -> str | None:
-        """Why the position can't be shown to come from this lost entry's own orders (None when it can)."""
-        if held <= 0:
-            return "its contracts have closed"
-        if held > len(filled):
-            return "more is held than it bought"
+    def _not_its_own(rec: dict, snap: dict, filled: list[str], held: float) -> tuple[str | None, bool]:
+        """(Why the position can't be shown to come from this lost entry's own orders, or None; and whether that's
+        certain: a later buy or sale is, a position that doesn't match its fills may only be TradingView lagging)."""
         fills = [f for f in snap.get("fills") or [] if f.get("symbol") == rec["symbol"]]
         times = [f.get("time") for f in fills if f.get("side") == "buy" and str(f.get("id")) in filled]
         start = min(times) if times and None not in times else None
@@ -222,10 +222,14 @@ class SplitRules:
             return start is None or f.get("time") is None or f["time"] >= start
 
         if any(f.get("side") == "buy" and str(f.get("id")) not in filled and since(f) for f in fills):
-            return "another buy came after it"
+            return "another buy came after it", True
         if any(f.get("side") == "sell" and since(f) for f in fills):
-            return "contracts were sold since"
-        return None
+            return "contracts were sold since", True
+        if held <= 0:
+            return "its contracts have closed", False
+        if held > len(filled):
+            return "more is held than it bought", False
+        return None, False
 
     def _sent_leg(self, rec: dict, i: str, tp: dict | None) -> dict:
         """The leg as sent (its role and ask-based prices); without ids, told apart by its TP's price."""

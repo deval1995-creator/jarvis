@@ -148,6 +148,16 @@
   .rules .rules-txt { flex: 1; font-size: 11px; color: var(--dim, #7fa3b8); letter-spacing: .05em; }
   .rules.armed .rules-txt { color: #3ddc97; }
   .rules button { padding: 3px 8px; font-size: 10px; }
+  .ticket { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 11px; }
+  .ticket .t-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .ticket .t-row > span { color: var(--dim, #7fa3b8); letter-spacing: .1em; font-size: 10px; text-transform: uppercase; }
+  .ticket button { padding: 3px 8px; font-size: 10px; }
+  .ticket button.sel { background: var(--c); color: var(--bg); }
+  .ticket input { width: 52px; font-size: 11px; padding: 2px 4px; background: transparent; color: #e6f6ff; border: 1px solid var(--line-hi); }
+  .ticket .t-card { margin-top: 8px; padding: 8px; border: 1px solid var(--line-hi); }
+  .ticket .t-title { font-size: 13px; font-weight: 600; color: #e6f6ff; margin-bottom: 4px; }
+  .ticket .t-err { margin-top: 6px; color: var(--warn); }
+  .ticket .t-msg { color: var(--dim, #7fa3b8); }
   .pos-foot { margin-top: 8px; font-size: 11px; color: var(--dim, #7fa3b8); display: flex; justify-content: space-between; gap: 8px; }
   .dev { display: block; margin-bottom: 8px; }
   .dev span { display: block; font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--dim, #7fa3b8); margin-bottom: 3px; }
@@ -273,6 +283,7 @@
   <div class="panel" id="pospanel">
     <h2><span>Position</span><span class="live" id="poslive"></span></h2>
     <div id="posbody"><div class="empty">Looking for your broker…</div></div>
+    <div id="ticket" class="ticket" hidden></div>
   </div>
   <div class="panel">
     <h2>Systems</h2>
@@ -884,6 +895,7 @@ function renderPosition(st) {
   posState = st;
   const panel = $("pospanel"), body = $("posbody"), live = $("poslive");
   const ok = st.status === "ok", ps = ok ? (st.positions || []) : [];
+  renderTicket(st, ok && !ps.length);
   const total = ps.reduce((a, p) => a + (p.pl || 0), 0);
   panel.classList.toggle("up", ps.length > 0 && total >= 0);
   panel.classList.toggle("down", ps.length > 0 && total < 0);
@@ -937,6 +949,7 @@ function ruleNote(t) { log.append(el("div", "note warnnote", "· Trade rules: " 
 function renderRules(r) {
   if (!r.state || r.state === "off") return;
   const box = el("div", "rules " + r.state);
+  if (r.state === "entering") { box.append(el("span", "rules-txt", entering(r))); $("posbody").append(box); return; }
   const act = (label, action, cls = "") => {
     const b = el("button", cls, label);
     b.onclick = async () => {
@@ -956,6 +969,69 @@ function renderRules(r) {
     box.append(el("span", "rules-txt", "RULES ARMED · " + (steps.join(" · ") || "time exit only")), act("Disarm", "disarm"));
   }
   $("posbody").append(box);
+}
+const entering = (r) => `Entering… ${r.n0} × ${r.symbol || "contract"}`;
+
+// ---- the entry ticket: CALL / PUT preview, then Confirm (Jarvis places the split bracket) ----
+let tkSide = "call", tkQty = 3, tkCard = null, tkTimer = null, tkBuilt = false;
+function tkClose() { clearTimeout(tkTimer); tkTimer = null; tkCard = null; const c = $("tkcard"); if (c) c.replaceChildren(); }
+function buildTicket() {
+  tkBuilt = true;
+  const box = $("ticket");
+  const row = el("div", "t-row");
+  const qtyBtns = [2, 3].map((n) => { const b = el("button", n === tkQty ? "sel" : "", String(n)); b.onclick = () => { tkQty = n; qtyBtns.forEach((x, i) => x.classList.toggle("sel", [2, 3][i] === n)); }; return b; });
+  const stop = el("input"); stop.id = "tkstop"; stop.type = "number"; stop.step = "0.5"; stop.min = "1"; stop.title = "Stop, % below the ask";
+  const go = (side) => async () => {
+    tkClose(); tkSide = side; $("tkerr").textContent = "";
+    const body = { side, qty: tkQty }; if (stop.value !== "") body.stop_pct = Number(stop.value);
+    try {
+      const t = await api("/api/trade_ticket", { method: "POST", body: JSON.stringify(body) });
+      if (t.error) { $("tkerr").textContent = t.error; return; }
+      showCard(t);
+    } catch (e) { $("tkerr").textContent = e.message; }
+  };
+  const call = el("button", "primary", "CALL"), put = el("button", "primary", "PUT");
+  call.id = "tkcall"; put.id = "tkput"; call.onclick = go("call"); put.onclick = go("put");
+  row.append(el("span", "", "Entry"), call, put, el("span", "", "qty"), ...qtyBtns, el("span", "", "stop %"), stop);
+  const tkcard = el("div"); tkcard.id = "tkcard";
+  const err = el("div", "t-err"); err.id = "tkerr";
+  box.append(row, tkcard, err);
+}
+function showCard(t) {
+  tkClose();
+  const card = el("div", "t-card"); tkCard = t.token;
+  const side = tkSide.toUpperCase();
+  const g = el("div", "pos-grid");
+  const row = (k, v) => g.append(el("span", "k", k), el("span", "v", v), el("span", "d", ""));
+  row("Ask", px(t.ask)); row("Stop", px(t.stop)); row("PT1", px(t.pt1));
+  if (t.pt2 != null) row("PT2", px(t.pt2));
+  row("Risk", usd(t.risk, false));
+  const btns = el("div", "t-row");
+  const ok = el("button", "primary", "Confirm"), no = el("button", "", "Cancel");
+  no.onclick = () => tkClose();
+  ok.onclick = async () => {
+    ok.disabled = true; no.disabled = true;  // one post per token
+    try {
+      const res = await api("/api/trade_ticket/confirm", { method: "POST", body: JSON.stringify({ token: t.token }) });
+      if (res.ok) tkClose(); else { tkClose(); $("tkerr").textContent = res.error || "Not placed."; }
+    } catch (e) { tkClose(); $("tkerr").textContent = e.message; }
+  };
+  btns.append(ok, no);
+  card.append(el("div", "t-title", `${side} · ${t.qty} × ${t.name || t.symbol}`), g, btns);
+  $("tkcard").append(card);
+  tkTimer = setTimeout(tkClose, 10000);  // the token dies after 10 s
+}
+function renderTicket(st, flat) {
+  if (!tkBuilt) { buildTicket(); const d = st.ticket && st.ticket.stop_pct_default; if (d != null) $("tkstop").value = d; }
+  const r = st.rules || {};
+  const busy = !flat || r.state === "entering" || r.state === "armed" && r.mode === "split";
+  $("ticket").hidden = false;
+  document.querySelectorAll("#ticket button, #ticket input").forEach((n) => { if (!n.closest("#tkcard")) n.disabled = busy; });
+  if (busy) tkClose();
+  let m = $("tkmsg");
+  if (!m) { m = el("div", "t-msg"); m.id = "tkmsg"; $("ticket").append(m); }
+  m.textContent = r.state === "entering" && flat ? entering(r) : "";
+  if (busy && !m.textContent) $("tkerr").textContent = "";
 }
 function tickSince() {
   document.querySelectorAll("#posbody .since").forEach((n) => { if (n.dataset.since) n.textContent = "In trade " + dur(Date.now() / 1000 - Number(n.dataset.since)); });

@@ -297,6 +297,7 @@ class TradeWatcher:
         self.broadcast = broadcast
         self.announce = announce
         self.proc: asyncio.subprocess.Process | None = None
+        self.rules_failing: set[str] = set()  # rules calls that raised last time (said once, until that call works)
 
     def status(self) -> dict:
         s = dict(self.tracker.state)
@@ -315,7 +316,7 @@ class TradeWatcher:
         if snap.get("type") == "result":  # an order command answered
             log.info("trade rules: result %s", snap)
             engine = self.split if str(snap.get("req", "")).startswith("split-") else self.rules
-            actions, rule_events = engine.result(snap)
+            actions, rule_events = self._rules_call(engine.result, snap)
             events = []
         else:
             self.snap = snap
@@ -325,7 +326,7 @@ class TradeWatcher:
             managed = engine.plan.symbol if engine.plan else (self.split.entry or {}).get("symbol") if split else None
             stepped, lost_events = False, []
             if not split and self.split.lost:  # an entry it lost track of earlier today: its fills may show up now
-                lost_acts, lost_events = self.split.step(snap)
+                lost_acts, lost_events = self._rules_call(self.split.step, snap)
                 if self.split.active():  # adopted: the split rules manage it from here
                     engine, split, stepped = self.split, True, True
                     managed = self.split.plan.symbol if self.split.plan else managed
@@ -333,7 +334,7 @@ class TradeWatcher:
                 else:
                     await self._send(lost_acts, self.split)  # e.g. cancelling its unfilled buys
             if not stepped:  # otherwise the rule book, as for any trade he enters himself
-                actions, rule_events = engine.step(snap)
+                actions, rule_events = self._rules_call(engine.step, snap)
             rule_events = lost_events + rule_events
             if self.split.handover:  # he took over a split trade: keep his stops no bigger than what he holds
                 self.rules.guard, self.split.handover = self.split.handover, None
@@ -434,7 +435,7 @@ class TradeWatcher:
             if not res.get("ok"):
                 self.watching = None  # ask again on the next reading
             return
-        actions, events = self.split.result(res)
+        actions, events = self._rules_call(self.split.result, res)
         await self._send(actions, self.split)
         self._sync_pending()
         for e in events:
@@ -460,9 +461,26 @@ class TradeWatcher:
                 await self.send(line)
             except Exception as e:
                 log.exception("couldn't send an order command")
-                more_a, more_e = engine.result({"req": a["req"], "ok": False, "error": f"watcher not running ({e})"})
+                more_a, more_e = self._rules_call(engine.result, {"req": a["req"], "ok": False, "error": f"watcher not running ({e})"})
                 for ev in more_e:
                     await self._say(ev)
+
+    def _rules_call(self, fn, arg) -> tuple[list[dict], list[dict]]:
+        """Run one step or result of the rules. One bad reading must never take the watcher down (the same reading
+        would only come round again): log it, say so once, and carry on with the next reading."""
+        name = getattr(fn, "__qualname__", repr(fn))
+        try:
+            out = fn(arg)
+        except Exception:
+            log.exception("trade rules failed on %s", str(arg)[:500])
+            if self.rules_failing:
+                self.rules_failing.add(name)
+                return [], []
+            self.rules_failing.add(name)
+            text = "Sir, my trade rules hit an error on a reading. I'm carrying on; keep an eye on the position."
+            return [], [{"title": "Rules error", "text": text, "say": text, "level": "warn"}]
+        self.rules_failing.discard(name)
+        return out
 
     async def _say(self, e: dict) -> None:
         log.info("trade: %s", e["text"])

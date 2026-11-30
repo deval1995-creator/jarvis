@@ -120,8 +120,8 @@ class SplitRules:
         now = now or time.time()
         if snap.get("status") != "ok":
             return [], []
-        if self.restored is not None:
-            self._restore(snap)
+        if self.restored is not None and not self._restore(snap):
+            return [], []
         late = self._expire(now)
         if self.plan:
             acts, events = self._step(snap, now)
@@ -199,7 +199,7 @@ class SplitRules:
                     return [], [event("Entry over", f"The entry I lost track of is over ({why}).", speak=False)]
                 return [], [event("Entry over", f"Sir, the position in {rec.get('name') or sym} isn't the entry I lost "
                                                 f"track of ({why}), so it's not under my rules.", level="warn")]
-        if pos is None or pos["side"] != "long":
+        if pos is None or pos["side"] != "long" or pos.get("avg") is None:  # (no average fill yet: not ready)
             return [], []
         if (held == len(filled) and all(self._child(snap, i, "stop") for i in filled)) or overdue or past:
             return self._adopt(rec, snap, pos, filled, now, past)
@@ -256,11 +256,15 @@ class SplitRules:
         legs, sent_stops = [], []
         for i in filled:
             s, t = self._child(snap, i, "stop"), self._child(snap, i, "limit")
+            if t and t.get("limit") is None:  # a target whose price can't be seen: taken as sent
+                t = {**t, "limit": self._sent_leg(rec, i, None)["tp"]}
             sent = self._sent_leg(rec, i, t)
-            moved = bool(t and sent["tp"] is not None and abs(t["limit"] - sent["tp"]) > tick / 2)
+            moved = bool(t and sent["tp"] is not None and t["limit"] is not None and abs(t["limit"] - sent["tp"]) > tick / 2)
+            seen = s.get("stop") if s else None  # a stop whose price can't be seen yet: taken as sent
             legs.append({"role": sent["role"], "entry_id": i, "stop_id": str(s["id"]) if s else None,
                          "tp_id": str(t["id"]) if t else None, "tp_moved_by_him": moved,
-                         "stop": s.get("stop") if s else None, "tp": t["limit"] if t else None, "done": None})
+                         "stop": (seen if seen is not None else sent["stop"]) if s else None,
+                         "tp": t["limit"] if t else None, "done": None})
             sent_stops.append(sent["stop"])
         # the profit roles go to the legs with a TP (and a stop), in order; every other leg is a runner
         n = len(legs)
@@ -285,7 +289,7 @@ class SplitRules:
                                       what=f"cancel the extra target at {p2(leg['tp'])}"))
             elif leg["tp_id"] and not leg["tp_moved_by_him"]:
                 want = up(avg * (1 + c[leg["role"]]), tick)
-                if abs(leg["tp"] - want) > tick / 2:
+                if leg["tp"] is None or abs(leg["tp"] - want) > tick / 2:
                     acts.append(self._act("modify", id=leg["tp_id"], symbol=sym, kind="limit", qty=1, price=want,
                                           leg=leg["entry_id"], what=f"correct a target to {p2(want)} (it stays at {p2(leg['tp'])})"))
         self.plan = SplitPlan(symbol=sym, name=rec.get("name") or sym, n0=n, avg=avg, armed_at=now, legs=legs,
@@ -396,10 +400,13 @@ class SplitRules:
             s = by_id.get(leg["stop_id"])
             if s is None:  # placed, not shown yet
                 continue
-            if s.get("stop") is not None and abs(s["stop"] - leg["stop"]) > tick / 2:
+            if leg["stop"] is None and s.get("stop") is not None:  # a price not known yet: what the broker shows
+                leg["stop"] = s["stop"]
+                self._save()
+            if s.get("stop") is not None and leg["stop"] is not None and abs(s["stop"] - leg["stop"]) > tick / 2:
                 moved.append((leg, s["stop"]))
             t = by_id.get(leg["tp_id"]) if leg["tp_id"] else None
-            if t and t.get("limit") is not None and abs(t["limit"] - leg["tp"]) > tick / 2:  # his TP: leave it
+            if t and t.get("limit") is not None and (leg["tp"] is None or abs(t["limit"] - leg["tp"]) > tick / 2):  # his TP
                 leg["tp"], leg["tp_moved_by_him"] = t["limit"], True
                 self._save()
                 events.append(event("Target moved", f"Target moved to {p2(t['limit'])}. I'll leave it there.", speak=False))
@@ -412,7 +419,7 @@ class SplitRules:
             self._save()
             acts = [self._act("modify", id=leg["stop_id"], symbol=p.symbol, qty=1, price=price, leg=leg["entry_id"],
                               what=f"move the other stops to {p2(price)}")
-                    for leg in live if leg["stop_id"] != "?" and abs(leg["stop"] - price) > tick / 2]
+                    for leg in live if leg["stop_id"] != "?" and (leg["stop"] is None or abs(leg["stop"] - price) > tick / 2)]
             if acts:
                 acts[-1]["say"] = f"Stops together at {p2(price)}."
             return self._send(acts, now), events
@@ -422,7 +429,7 @@ class SplitRules:
         want, base = stop_target(p.avg, p.size, p.k, p.high, c)
         acts = []
         for leg in (x for x in live if x["stop_id"] != "?"):  # (a stop placed but not seen yet waits a reading)
-            mandatory = leg["stop"] < base - EPS
+            mandatory = leg["stop"] is None or leg["stop"] < base - EPS
             if mandatory or (want - leg["stop"]) >= c["min_step"] - EPS:
                 acts.append(self._act("modify", id=leg["stop_id"], symbol=p.symbol, qty=1, price=want, leg=leg["entry_id"],
                                       trail=not mandatory, what=f"move the stop to {p2(want)}"))
@@ -572,21 +579,26 @@ class SplitRules:
         return next((o for o in snap.get("working") or [] if o.get("side") == "sell" and str(o.get("parent")) == parent
                      and o.get("type") in types), None)
 
-    def _restore(self, snap: dict) -> None:
+    def _restore(self, snap: dict) -> bool:
+        """Pick up the saved state; False (try again on the next reading) while the position's average isn't known."""
         saved, self.restored = self.restored, None
         if not isinstance(saved, dict):
-            return
-        self.entry = saved.get("entry")  # an entry under way: its own time limits apply
-        self.lost = list(saved.get("lost") or [])
+            return True
         try:
             p = SplitPlan(**{k: v for k, v in (saved.get("plan") or {}).items() if k in SplitPlan.__dataclass_fields__})
         except TypeError:
             p = None
         pos = self._pos(snap, p.symbol) if p else None
+        if pos and pos.get("avg") is None:
+            self.restored = saved
+            return False
+        self.entry = saved.get("entry")  # an entry under way: its own time limits apply
+        self.lost = list(saved.get("lost") or [])
         if p and pos and pos["side"] == "long" and abs(float(pos["avg"]) - p.avg) <= 0.02 * p.avg \
                 and float(pos["qty"]) <= len(p.live()):
             self.plan = p
         self._save()
+        return True
 
     def _past_exit(self, now: float) -> bool:
         t = exit_dt(self.cfg, now)

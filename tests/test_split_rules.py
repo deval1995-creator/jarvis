@@ -850,3 +850,71 @@ def test_two_lost_entries_each_have_their_own_grace():
         acts, ev = sr.step(reading(), t + dt)
         assert acts == []
     assert [r["req"] for r in sr.lost] == ["enter-9"] and sr.plan is None
+
+
+# ---------- one bad reading never takes the watcher down ----------
+
+def test_a_reading_without_an_average_waits_for_one():
+    sr, b, ev = started(2)
+    b.fill_entries()
+    b.avg = None                                        # TradingView hasn't priced the position yet
+    for t in (T0 + 2, T0 + 20):                         # not even once overdue
+        acts, ev2 = sr.step(b.snap(), t)
+        assert acts == [] and sr.plan is None
+    b.avg = 2.66
+    ev, now = run(sr, b, T0 + 21)
+    assert sr.plan is not None and sr.plan.avg == 2.66 and [s["stop"] for s in stops(b)] == [2.27, 2.27]
+
+
+def test_a_restart_waits_for_a_reading_with_an_average():
+    mem = Mem()
+    sr, b, ev, now = entered(2, store=mem)
+    again = SplitRules(dict(CFG), store=mem)
+    b.avg = None
+    assert again.step(b.snap(), now + 60) == ([], []) and again.active()
+    b.avg = 2.66
+    again.step(b.snap(), now + 61)
+    assert again.plan is not None and len(again.plan.legs) == 2
+
+
+def test_a_bracket_stop_without_a_price_is_taken_as_sent():
+    sr, b, ev = started(2)
+    b.fill_entries()
+    for s in stops(b):
+        s["stop"] = None                                # the stop shows, its price doesn't (yet)
+    ev, now = run(sr, b, T0 + 1, None, ev)
+    assert sr.plan is not None and [s["stop"] for s in stops(b)] == [2.27, 2.27]
+    b.move(2.93)
+    for leg in sr.plan.live():
+        leg["stop"] = None                              # e.g. a plan saved by an older version
+    ev, now = run(sr, b, now)
+    assert [s["stop"] for s in stops(b)] == [2.69] and b.rejected == [] and b.uncovered == []
+
+
+def test_watcher_survives_rules_that_raise(caplog):
+    import logging
+    caplog.set_level(logging.ERROR, logger="core.trades")
+    w, sent = watcher()
+    said = []
+
+    async def announce(title, text, level="info", speak=None):
+        said.append(text)
+
+    w.announce = announce
+    flat = {"status": "ok", "broker_id": "paper", "positions": [], "working": [], "fills": []}
+
+    def boom(*a, **k):
+        raise TypeError("unsupported operand type(s) for -: 'NoneType' and 'float'")
+
+    real, w.rules.step = w.rules.step, boom
+    asyncio.run(w.handle(flat))                         # returns: no exception escapes
+    asyncio.run(w.handle(flat))
+    assert len([t for t in said if "error" in t]) == 1  # said once, not on every reading
+    assert any(r.name == "core.trades" and r.levelno >= logging.ERROR for r in caplog.records)
+    w.split.result = boom
+    asyncio.run(w.handle({"type": "result", "req": "enter-1", "ok": True, "ids": ["e1"]}))
+    asyncio.run(w.handle({"type": "result", "req": "split-1", "ok": True}))
+    w.rules.step = real                                 # the next good reading is handled as usual
+    pos = {"id": "1", "symbol": SYM, "name": "x", "qty": 2, "side": "long", "avg": 4.0, "pl": None, "last": 4.0, "bid": 4.0}
+    asyncio.run(w.handle({**flat, "positions": [pos]}))
+    assert w.status()["rules"]["state"] == "offered"

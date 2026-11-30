@@ -323,7 +323,14 @@ class TradeWatcher:
             engine = self._engine()
             split = engine is self.split
             managed = engine.plan.symbol if engine.plan else (self.split.entry or {}).get("symbol") if split else None
-            actions, rule_events = engine.step(snap)
+            stepped = False
+            if not split and self.split.lost:  # an entry it lost track of earlier today: its fills may show up now
+                actions, rule_events = self.split.step(snap)
+                if self.split.active() or actions or rule_events:
+                    engine, split, stepped = self.split, True, True
+                    managed = self.split.plan.symbol if self.split.plan else managed
+            if not stepped:
+                actions, rule_events = engine.step(snap)
             if self.split.handover:  # he took over a split trade: keep his stops no bigger than what he holds
                 self.rules.guard, self.split.handover = self.split.handover, None
 

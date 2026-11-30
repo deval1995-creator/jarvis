@@ -34,6 +34,7 @@ class Broker:
         self.uncovered = []    # any moment the working sells added up to more than the position
         self.reject_legs = {}  # leg index -> error, at entry
         self.linger = False    # a filled TP's own stop stays working (IBKR hasn't cancelled it yet)
+        self.reject_cancel = False  # entry buys refuse to cancel
 
     def _id(self, p="o"):
         self.n += 1
@@ -94,6 +95,8 @@ class Broker:
                 return r
             if o["side"] == "buy" and a["id"] not in (a.get("entry_ids") or []):
                 return self._refuse(r, "not a sell order")
+            if o["side"] == "buy" and self.reject_cancel:
+                return self._refuse(r, "cancel refused")
             del self.orders[a["id"]]
             return r
         if a["cmd"] == "modify":
@@ -120,8 +123,9 @@ class Broker:
             return r
         raise AssertionError(f"unknown command {a}")
 
-    def fill_entries(self, which=None, avg=2.66):
-        """The entry orders fill (all, or the given leg indexes), at TradingView's average `avg`."""
+    def fill_entries(self, which=None, avg=2.66, no_stop=()):
+        """The entry orders fill (all, or the given leg indexes), at TradingView's average `avg`.
+        Legs in `no_stop` show no bracket stop (only their TP, if they have one)."""
         entries = [oid for oid, o in self.orders.items() if o["side"] == "buy"]
         for i, oid in enumerate(entries):
             if which is not None and i not in which:
@@ -130,7 +134,8 @@ class Broker:
             self.fills.append({"id": oid, "symbol": SYM, "side": "buy", "avg": avg, "type": "market", "qty": 1, "filled": 1})
             self.qty += 1
             leg = self.legs[oid]
-            self._new("stop", leg["stop"], parent=oid)
+            if i not in no_stop:
+                self._new("stop", leg["stop"], parent=oid)
             if leg["tp"] is not None:
                 self._new("limit", leg["tp"], parent=oid)
         self.avg, self.bid = avg, avg
@@ -550,3 +555,117 @@ def test_watcher_manual_trade_still_goes_to_the_rule_book():
     pos = {"id": "1", "symbol": SYM, "name": "x", "qty": 2, "side": "long", "avg": 4.0, "pl": None, "last": 4.0, "bid": 4.0}
     asyncio.run(w.handle({"status": "ok", "broker_id": "paper", "positions": [pos], "working": [], "fills": []}))
     assert w.status()["rules"]["state"] == "offered" and "mode" not in w.status()["rules"]
+
+
+# ---------- never abandon what Jarvis bought ----------
+
+def given_up(qty=3, store=None):
+    """Entry placed at the broker, but its answer hasn't arrived: after the time limit Jarvis stops waiting."""
+    b = Broker()
+    sr = SplitRules(dict(CFG), store)
+    e = entry(qty)
+    sr.expect(e)
+    res = b.apply(enter_cmd(e))                         # the answer is held back
+    acts, ev = sr.step(b.snap(), T0 + 14)
+    assert acts == [] and sr.entry is None and len(sr.lost) == 1 and ev[0]["level"] == "warn"
+    return sr, b, res
+
+
+def test_late_enter_answer_after_the_give_up_is_adopted():
+    sr, b, res = given_up(3)
+    acts, ev = sr.result(res, T0 + 20)                  # the answer turns up late: its ids are kept
+    assert acts == [] and sr.lost[0]["ids"] == ["e1", "e2", "e3"]
+    b.fill_entries()
+    ev, now = run(sr, b, T0 + 20)
+    assert sr.plan is not None and sr.lost == [] and any("You're in" in t for t in texts(ev))
+    assert [s["stop"] for s in stops(b)] == [2.27, 2.27, 2.27] and [t["limit"] for t in tps(b)] == [2.93, 3.20]
+    b.move(2.93)
+    ev, now = run(sr, b, now)
+    assert [s["stop"] for s in stops(b)] == [2.69, 2.69] and b.rejected == [] and b.uncovered == []
+
+
+def test_lost_entry_is_adopted_from_its_fills_even_after_a_restart():
+    mem = Mem()
+    sr, b, res = given_up(2, store=mem)                 # no answer ever arrives
+    again = SplitRules(dict(CFG), store=mem)
+    b.fill_entries()                                    # the buys fill later
+    ev, now = run(again, b, T0 + 30)
+    assert again.plan is not None and sorted(leg["role"] for leg in again.plan.legs) == ["pt1", "runner"]
+    assert [s["stop"] for s in stops(b)] == [2.27, 2.27] and [t["limit"] for t in tps(b)] == [2.93]
+    assert again.lost == [] and b.rejected == [] and b.uncovered == []
+
+
+def test_a_leg_without_a_visible_stop_gets_one_and_both_are_managed():
+    sr, b, ev = started(3)
+    b.fill_entries(no_stop={1})                         # the PT2 leg's bracket stop never shows
+    ev, now = run(sr, b, T0 + 1, None, ev)
+    assert sr.plan is None                              # a moment for it to show...
+    ev, now = run(sr, b, T0 + 9, None, ev)              # ...then the contracts are adopted anyway
+    assert sr.plan is not None and sr.entry is None
+    assert [s["stop"] for s in stops(b)] == [2.27, 2.27, 2.27]   # its TP made room for a stop of its own
+    assert [t["limit"] for t in tps(b)] == [2.93]
+    assert any("had no stop" in t for t in texts(ev)) and any("Stop placed at 2.27" in t for t in texts(ev))
+    assert sorted(leg["role"] for leg in sr.plan.legs) == ["pt1", "runner", "runner"]
+    b.move(2.93)                                        # PT1: both remaining contracts to break-even
+    ev, now = run(sr, b, now)
+    assert [s["stop"] for s in stops(b)] == [2.69, 2.69]
+    b.move(3.20)                                        # then they trail together
+    ev, now = run(sr, b, now)
+    assert [s["stop"] for s in stops(b)] == [2.93, 2.93]
+    assert b.rejected == [] and b.uncovered == []
+
+
+def test_an_entry_buy_that_wont_cancel_is_kept_and_adopted_when_it_fills():
+    sr, b, ev = started(2)
+    b.reject_cancel = True
+    acts, ev = sr.step(b.snap(), T0 + 5.5)
+    ev, now = run(sr, b, T0 + 5.5, acts, ev)
+    warned = [t for t in texts(ev) if "couldn't cancel the unfilled entry" in t]
+    assert len(warned) == 1 and sr.entry is not None   # still tracked, not dropped
+    acts, ev = sr.step(b.snap(), T0 + 40)               # tries again a while later, without saying it again
+    ev, now = run(sr, b, T0 + 40, acts, ev)
+    assert not [t for t in texts(ev) if "couldn't cancel" in t] and sr.entry is not None
+    b.fill_entries()                                    # the buys fill after all
+    ev, now = run(sr, b, now)
+    assert sr.plan is not None and sr.entry is None and [s["stop"] for s in stops(b)] == [2.27, 2.27]
+    assert set(b.rejected) == {"cancel refused"} and b.uncovered == []
+
+
+def test_time_exit_covers_legs_adopted_after_a_give_up():
+    sr, b, res = given_up(3)
+    late = datetime(2026, 11, 30, 15, 30, 1, tzinfo=ET).timestamp()
+    b.fill_entries()                                    # the buys only show at the time exit
+    acts, ev = sr.step(b.snap(), late)
+    assert acts == [] and sr.plan is not None           # adopted, no corrections: the exit is next
+    ev, now = run(sr, b, late, acts, ev)
+    assert b.qty == 0 and not b.orders and sr.plan is None
+    assert any("Closed you out at market" in t for t in texts(ev))
+    assert b.rejected == [] and b.uncovered == []
+
+
+def test_watcher_adopts_a_lost_entry_when_its_fills_show():
+    w, sent = watcher()
+    b = Broker()
+    e = {**entry(2), "sent_at": time.time() - 20}       # sent 20 s ago, never answered
+    w.pending_entry = e
+    w.split.expect(e)
+    b.apply(enter_cmd(e))
+    asyncio.run(w.handle(b.snap()))
+    assert w.pending_entry is None and w.split.lost and w.status()["rules"]["state"] == "off"
+    b.fill_entries()
+    asyncio.run(w.handle(b.snap()))
+    assert w.status()["rules"]["mode"] == "split" and w.status()["rules"]["state"] == "armed"
+    assert [c for c in sent if c["cmd"] == "modify"]
+
+
+def test_a_lost_entry_never_adopts_his_own_later_buy():
+    sr, b, res = given_up(2)
+    late_buy = {"id": "his", "symbol": SYM, "side": "buy", "avg": 2.80, "type": "market", "qty": 1, "filled": 1,
+                "time": (T0 + 600) * 1000}             # ten minutes later: his own trade, not the lost entry's
+    b.orders.clear()
+    b.qty, b.avg, b.bid = 1, 2.80, 2.80
+    b.fills.append(late_buy)
+    acts, ev = sr.step(b.snap(), T0 + 610)
+    assert acts == [] and sr.plan is None
+    sr.expect(entry(2, req="enter-2"))                  # a new confirmed entry ends the old record
+    assert sr.lost == []

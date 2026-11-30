@@ -16,7 +16,10 @@ math as core/trade_rules.py). After PT1, a stop he moves hands the trade back to
 (15:30 ET) every working TP and stop is cancelled first, then the rest is closed at market.
 
 The entry itself: `expect()` holds the confirmed entry until its orders fill. Market orders should fill at
-once; whatever hasn't after a few seconds is cancelled, and the rules run on what did fill.
+once; whatever hasn't after a few seconds is cancelled, and the rules run on what did fill. Jarvis never
+abandons contracts it bought: an entry it loses track of (no answer, fills it can't see yet) is kept for the
+rest of the day and adopted when its answer or its fills turn up, and a contract whose bracket stop can't be
+seen gets a stop of its own.
 """
 
 from __future__ import annotations
@@ -49,6 +52,11 @@ class SplitPlan:
     def live(self) -> list[dict]:
         return [leg for leg in self.legs if not leg["done"]]
 
+    @property
+    def size(self) -> int:
+        """The contract count the targets and trail follow: one per profit target, plus the runner(s)."""
+        return sum(1 for leg in self.legs if leg["role"] != "runner") + 1
+
 
 class SplitRules:
     """Like RuleBook: step() on each reading, result() on each order answer; emits actions and events."""
@@ -58,7 +66,8 @@ class SplitRules:
     def __init__(self, cfg: dict | None = None, store=None):
         self.cfg = cfg or load_config()
         self.store = store
-        self.entry: dict | None = None   # the confirmed entry, until its orders are filled (or given up)
+        self.entry: dict | None = None   # the confirmed entry, until its orders are filled (or lost track of)
+        self.lost: list[dict] = []       # entries lost track of today: adopted if their answer or fills turn up
         self.plan: SplitPlan | None = None
         self.inflight: dict[str, dict] = {}
         self.settle_until = 0.0
@@ -76,6 +85,8 @@ class SplitRules:
     def expect(self, entry: dict | None) -> None:
         """The entry Deval confirmed (TradeWatcher.pending_entry), or None to forget it (it wasn't sent)."""
         self.restored = None
+        if entry:  # confirmed only with no QQQ option held and no buy working: earlier lost entries are over
+            self.lost = []
         self.entry = {**entry, "ids": None, "cancel_sent": False} if entry else None
         self._save()
 
@@ -86,7 +97,7 @@ class SplitRules:
             steps = [{"label": f"PT{RANK[leg['role']] + 1} {p2(leg['tp'])}", "done": leg["done"] == "tp"} for leg in targets]
             stop = min((leg["stop"] for leg in p.live() if leg["stop"] is not None), default=None)
             return {"state": "armed", "mode": "split", "symbol": p.symbol, "n0": p.n0, "k": p.k, "steps": steps,
-                    "stop": stop, "high": p.high or None, "trailing": trailing(p.avg, p.n0, p.k, p.high, self.cfg)}
+                    "stop": stop, "high": p.high or None, "trailing": trailing(p.avg, p.size, p.k, p.high, self.cfg)}
         if self.entry:
             return {"state": "entering", "mode": "split", "symbol": self.entry["symbol"], "n0": self.entry["qty"], "k": 0,
                     "steps": [], "stop": None, "high": None, "trailing": False}
@@ -113,93 +124,157 @@ class SplitRules:
             acts, events = self._step(snap, now)
         elif self.entry:
             acts, events = self._entering(snap, now)
+        elif self.lost:
+            acts, events = self._lost(snap, now)
         else:
             acts, events = [], []
         return acts, late + events
 
     def _entering(self, snap: dict, now: float) -> tuple[list[dict], list[dict]]:
         e, c = self.entry, self.cfg
-        give_up = now - e["sent_at"] > c["entry_fill_s"] + c["timeout_s"]
         if e["ids"] is None:  # the enter command hasn't been answered
-            if give_up:
-                return self._drop_entry("Sir, no answer on the entry. Please check TradingView: anything bought "
-                                        "there isn't under my rules.")
+            if now - e["sent_at"] > c["entry_fill_s"] + c["timeout_s"]:
+                return self._lose("Sir, no answer on the entry yet. I'm watching for its fills: anything it bought, "
+                                  "I'll manage.")
             return [], []
-        if self.inflight or now < self.settle_until:
-            return [], []
-        sym = e["symbol"]
-        placed = [i for i in e["ids"] if i]
-        bought = {str(f.get("id")) for f in snap.get("fills") or [] if f.get("symbol") == sym and f.get("side") == "buy"}
-        filled = [i for i in placed if i in bought]
-        buys = [o for o in snap.get("working") or [] if o.get("side") == "buy" and str(o["id"]) in placed]
-        pos = self._pos(snap, sym)
-        held = float(pos["qty"]) if pos and pos["side"] == "long" else 0.0
-        if filled and not buys and held == len(filled) and all(self._child(snap, i, "stop") for i in filled):
-            return self._adopt(snap, pos, filled, now)
-        if now - e["sent_at"] < c["entry_fill_s"]:
-            return [], []
-        if buys and not e["cancel_sent"]:  # no fill within the time: cancel what's still working
-            e["cancel_sent"] = True
+        return self._resolve(e, snap, now)
+
+    def _lost(self, snap: dict, now: float) -> tuple[list[dict], list[dict]]:
+        """Entries given up on earlier today: if their fills turn up, the contracts are still Jarvis's to manage."""
+        today = datetime.fromtimestamp(now, ET).date()
+        kept = [r for r in self.lost if datetime.fromtimestamp(r["sent_at"], ET).date() == today]
+        if len(kept) != len(self.lost):
+            self.lost = kept
             self._save()
-            return self._send([self._act("cancel", id=str(o["id"]), symbol=sym, entry_ids=placed,
-                                         what="cancel the unfilled entry order") for o in buys], now), []
-        if not filled and not buys and held == 0:
-            how = "I cancelled it." if e["cancel_sent"] else "Nothing was bought."
-            return self._drop_entry(f"No fill on the entry within {c['entry_fill_s']:g} seconds, sir. {how}", "No fill")
-        if give_up:
-            return self._drop_entry("Sir, I can't match the entry's fills and stops. Please check the position: "
-                                    "it isn't under my rules.")
+        for rec in list(self.lost):
+            acts, events = self._resolve(rec, snap, now)
+            if acts or events or self.plan:
+                return acts, events
         return [], []
 
-    def _adopt(self, snap: dict, pos: dict, filled: list[str], now: float) -> tuple[list[dict], list[dict]]:
-        """The entry filled: re-plan to what filled, correct every stop and TP to the real average fill."""
-        e, c = self.entry, self.cfg
-        tick = c["tick"]
+    def _resolve(self, rec: dict, snap: dict, now: float) -> tuple[list[dict], list[dict]]:
+        """An entry's orders: cancel what hasn't filled in time, then adopt what did, leg by leg."""
+        c = self.cfg
+        if self.inflight or now < self.settle_until:
+            return [], []
+        sym = rec["symbol"]
+        ids = [i for i in rec.get("ids") or [] if i]
+        filled = self._filled(rec, snap)
+        buys = [o for o in snap.get("working") or [] if o.get("side") == "buy" and str(o["id"]) in ids]
+        pos = self._pos(snap, sym)
+        held = float(pos["qty"]) if pos and pos["side"] == "long" else 0.0
+        late = now - rec["sent_at"] >= c["entry_fill_s"]
+        overdue = now - rec["sent_at"] > c["entry_fill_s"] + c["timeout_s"]
+        past = c["time_exit"] and self._past_exit(now)
+        if buys:  # never adopt beside a buy that may still fill; cancel it once it's late (again if refused)
+            if (late or past) and now >= rec.get("cancel_next", 0.0):
+                rec["cancel_next"], rec["cancel_sent"] = now + c["retry_s"], True
+                self._save()
+                return self._send([self._act("cancel", id=str(o["id"]), symbol=sym, entry_ids=ids, entry_req=rec["req"],
+                                             what="cancel the unfilled entry order") for o in buys], now), []
+            return [], []
+        if not filled:
+            if rec is self.entry and late and held == 0:
+                how = "I cancelled it." if rec.get("cancel_sent") else "Nothing was bought."
+                return self._lose(f"No fill on the entry within {c['entry_fill_s']:g} seconds, sir. {how}", "No fill")
+            if rec is self.entry and overdue:
+                return self._lose("Sir, I can't see the entry's fills yet. I'm watching for them: anything it bought, "
+                                  "I'll manage.")
+            return [], []
+        if pos is None or pos["side"] != "long":
+            return [], []
+        if (held == len(filled) and all(self._child(snap, i, "stop") for i in filled)) or overdue or past:
+            return self._adopt(rec, snap, pos, filled, now, past)
+        return [], []
+
+    def _filled(self, rec: dict, snap: dict) -> list[str]:
+        """The entry's orders that filled: by their ids, or (no answer from the enter command) the buys on its
+        symbol within a minute of sending it (market orders fill at once; a later buy is his own)."""
+        buys = [f for f in snap.get("fills") or [] if f.get("symbol") == rec["symbol"] and f.get("side") == "buy"]
+        if rec.get("ids") is not None:
+            got = {str(f.get("id")) for f in buys}
+            return [i for i in rec["ids"] if i and i in got]
+        since, until = (rec["sent_at"] - 5) * 1000, (rec["sent_at"] + 60) * 1000
+        return [str(f["id"]) for f in buys if f.get("time") is None or since <= f["time"] <= until][:len(rec["legs"])]
+
+    def _sent_leg(self, rec: dict, i: str, tp: dict | None) -> dict:
+        """The leg as sent (its role and ask-based prices); without ids, told apart by its TP's price."""
+        if rec.get("ids") and i in rec["ids"]:
+            return rec["legs"][rec["ids"].index(i)]
+        with_tp = [x for x in rec["legs"] if x["tp"] is not None]
+        if tp is None or not with_tp:
+            return rec["legs"][-1]
+        return min(with_tp, key=lambda x: abs(x["tp"] - tp["limit"]))
+
+    def _adopt(self, rec: dict, snap: dict, pos: dict, filled: list[str], now: float,
+               past: bool) -> tuple[list[dict], list[dict]]:
+        """The entry filled: re-plan to what filled, correct every stop and TP to the real average fill, and give
+        any contract whose bracket stop can't be seen a stop of its own."""
+        c = self.cfg
+        tick, sym = c["tick"], rec["symbol"]
         avg = float(pos["avg"])
-        legs = []
+        legs, sent_stops = [], []
         for i in filled:
-            sent = e["legs"][e["ids"].index(i)]  # the leg as sent: its role and ask-based prices
             s, t = self._child(snap, i, "stop"), self._child(snap, i, "limit")
+            sent = self._sent_leg(rec, i, t)
             moved = bool(t and sent["tp"] is not None and abs(t["limit"] - sent["tp"]) > tick / 2)
-            legs.append({"role": sent["role"], "entry_id": i, "stop_id": str(s["id"]), "tp_id": str(t["id"]) if t else None,
-                         "tp_moved_by_him": moved, "stop": s.get("stop"), "tp": t["limit"] if t else None,
-                         "sent_stop": sent["stop"], "done": None})
-        # the profit roles go to the legs that have a TP, in order; every other leg is a runner
+            legs.append({"role": sent["role"], "entry_id": i, "stop_id": str(s["id"]) if s else None,
+                         "tp_id": str(t["id"]) if t else None, "tp_moved_by_him": moved,
+                         "stop": s.get("stop") if s else None, "tp": t["limit"] if t else None, "done": None})
+            sent_stops.append(sent["stop"])
+        # the profit roles go to the legs with a TP (and a stop), in order; every other leg is a runner
         n = len(legs)
-        with_tp = sorted((leg for leg in legs if leg["tp_id"]), key=lambda leg: RANK[leg["role"]])
+        with_tp = sorted((leg for leg in legs if leg["tp_id"] and leg["stop_id"]), key=lambda leg: RANK[leg["role"]])
         for leg in legs:
             leg["role"] = "runner"
         for leg, role in zip(with_tp, [r for r in ROLES[n] if r != "runner"]):
             leg["role"] = role
         # a stop he dragged before the correction sets the price for all; else the stop % below the fill
-        sent = [leg.pop("sent_stop") for leg in legs]
-        dragged = [leg for leg, was in zip(legs, sent) if leg["stop"] is not None and abs(leg["stop"] - was) > tick / 2]
-        stop = dragged[-1]["stop"] if dragged else up(avg * (1 - e["stop_pct"] / 100), tick)
+        dragged = [leg for leg, was in zip(legs, sent_stops) if leg["stop"] is not None and abs(leg["stop"] - was) > tick / 2]
+        stop = dragged[-1]["stop"] if dragged else up(avg * (1 - rec["stop_pct"] / 100), tick)
         acts = []
-        for leg in legs:
-            if leg["stop"] is None or abs(leg["stop"] - stop) > tick / 2:
-                acts.append(self._act("modify", id=leg["stop_id"], symbol=e["symbol"], qty=1, price=stop, leg=leg["entry_id"],
+        for leg in legs if not past else []:  # past the time exit: no corrections, the exit cancels everything
+            if leg["stop_id"] is None:
+                acts += self._restop(leg, stop, sym)
+                continue
+            if abs(leg["stop"] - stop) > tick / 2:
+                acts.append(self._act("modify", id=leg["stop_id"], symbol=sym, qty=1, price=stop, leg=leg["entry_id"],
                                       what=f"correct a stop to {p2(stop)} (it stays at {p2(leg['stop'])})"))
             if leg["tp_id"] and leg["role"] == "runner":
-                acts.append(self._act("cancel", id=leg["tp_id"], symbol=e["symbol"], leg=leg["entry_id"], tp=True,
+                acts.append(self._act("cancel", id=leg["tp_id"], symbol=sym, leg=leg["entry_id"], tp=True,
                                       what=f"cancel the extra target at {p2(leg['tp'])}"))
             elif leg["tp_id"] and not leg["tp_moved_by_him"]:
                 want = up(avg * (1 + c[leg["role"]]), tick)
                 if abs(leg["tp"] - want) > tick / 2:
-                    acts.append(self._act("modify", id=leg["tp_id"], symbol=e["symbol"], kind="limit", qty=1, price=want,
+                    acts.append(self._act("modify", id=leg["tp_id"], symbol=sym, kind="limit", qty=1, price=want,
                                           leg=leg["entry_id"], what=f"correct a target to {p2(want)} (it stays at {p2(leg['tp'])})"))
-        self.plan = SplitPlan(symbol=e["symbol"], name=e.get("name") or e["symbol"], n0=n, avg=avg, armed_at=now, legs=legs,
+        self.plan = SplitPlan(symbol=sym, name=rec.get("name") or sym, n0=n, avg=avg, armed_at=now, legs=legs,
                               high=float(sell_price(pos) or avg))
-        self.entry = None
+        if rec is self.entry:
+            self.entry = None
+        else:
+            self.lost = [r for r in self.lost if r is not rec]
         self._save()
         targets = []
         for leg in sorted(legs, key=lambda leg: RANK[leg["role"]]):
             if leg["role"] != "runner":
                 px = leg["tp"] if leg["tp_moved_by_him"] else up(avg * (1 + c[leg["role"]]), tick)
                 targets.append(f"PT{RANK[leg['role']] + 1} {p2(px)}")
-        head = f"You're in, sir: {n} at {p2(avg)}." if n == e["qty"] else f"Only {n} of {e['qty']} filled, sir, at {p2(avg)}."
+        head = f"You're in, sir: {n} at {p2(avg)}." if n == rec["qty"] else f"Only {n} of {rec['qty']} filled, sir, at {p2(avg)}."
         plan = ", ".join([f"Stop {p2(stop)}"] + targets) + (", then I trail the runner." if targets else "; just the time exit.")
-        return self._send(acts, now), [event("Rules armed", f"{head} {plan}")]
+        bare = sum(1 for leg in legs if leg["stop_id"] is None)
+        if bare and not past:
+            plan += f" {bare} had no stop I could see: placing one at {p2(stop)}."
+        return self._send(acts, now), [event("Rules armed", f"{head} {plan}", level="warn" if bare else "info")]
+
+    def _restop(self, leg: dict, price: float, sym: str) -> list[dict]:
+        """A stop for a contract that has none. Its TP goes first: a plain stop beside it would be uncovered."""
+        place = {"cmd": "place", "symbol": sym, "kind": "stop", "qty": 1, "price": price, "leg": leg["entry_id"],
+                 "what": f"place a stop at {p2(price)}"}
+        if leg["tp_id"]:
+            return [self._act("cancel", id=leg["tp_id"], symbol=sym, leg=leg["entry_id"], tp=True, then=place,
+                              what="cancel a target to make room for its missing stop")]
+        return [self._act(**place)]
 
     def _step(self, snap: dict, now: float) -> tuple[list[dict], list[dict]]:
         p, c = self.plan, self.cfg
@@ -243,12 +318,21 @@ class SplitRules:
             return [], events
 
         by_id = {str(o["id"]): o for o in mine}
-        known = {leg["stop_id"] for leg in live} | {leg["tp_id"] for leg in live if leg["tp_id"]}
+        for leg in live:  # a stop Jarvis placed but whose id the broker didn't say: the plain stop that appeared
+            if leg["stop_id"] == "?":
+                taken = {x["stop_id"] for x in live} | {x["tp_id"] for x in live}
+                new = next((o for o in mine if not o.get("parent") and o["type"] in ("stop", "stop_limit")
+                            and str(o["id"]) not in taken), None)
+                if new:
+                    leg["stop_id"] = str(new["id"])
+                    self._save()
+        known = {leg["stop_id"] for leg in live if leg["stop_id"]} | {leg["tp_id"] for leg in live if leg["tp_id"]}
         done = {leg["entry_id"] for leg in p.legs if leg["done"]}
         lingering = [o for o in mine if str(o["id"]) not in known and o.get("parent") in done]
         if [o for o in mine if str(o["id"]) not in known and o.get("parent") not in done]:
             return self._takeover("you placed your own sell order", events)
-        missing = [leg for leg in live if leg["stop_id"] not in by_id or (leg["tp_id"] and leg["tp_id"] not in by_id)]
+        missing = [leg for leg in live if (leg["stop_id"] and leg["stop_id"] not in by_id)
+                   or (leg["tp_id"] and leg["tp_id"] not in by_id)]
         if lingering or missing:  # a filled bracket's other half not cancelled yet, or a fill not shown yet
             if self._grace(now):
                 return [], events
@@ -257,11 +341,18 @@ class SplitRules:
             return self._send([self._act("cancel", id=str(o["id"]), symbol=p.symbol, what="cancel a filled bracket's leftover")
                                for o in lingering], now), events
         self.mismatch_since = None
+        bare = [leg for leg in live if leg["stop_id"] is None]
+        if bare:  # a contract without a stop (its bracket stop never showed, or placing one was refused): never leave it
+            price = min((leg["stop"] for leg in live if leg["stop"] is not None), default=None) or \
+                up(p.avg * (1 - c["entry_stop_pct"]), c["tick"])
+            return self._send([a for leg in bare for a in self._restop(leg, price, p.symbol)], now), events
 
         tick = c["tick"]
         moved = []  # stops he dragged
         for leg in live:
-            s = by_id[leg["stop_id"]]
+            s = by_id.get(leg["stop_id"])
+            if s is None:  # placed, not shown yet
+                continue
             if s.get("stop") is not None and abs(s["stop"] - leg["stop"]) > tick / 2:
                 moved.append((leg, s["stop"]))
             t = by_id.get(leg["tp_id"]) if leg["tp_id"] else None
@@ -278,16 +369,16 @@ class SplitRules:
             self._save()
             acts = [self._act("modify", id=leg["stop_id"], symbol=p.symbol, qty=1, price=price, leg=leg["entry_id"],
                               what=f"move the other stops to {p2(price)}")
-                    for leg in live if abs(leg["stop"] - price) > tick / 2]
+                    for leg in live if leg["stop_id"] != "?" and abs(leg["stop"] - price) > tick / 2]
             if acts:
                 acts[-1]["say"] = f"Stops together at {p2(price)}."
             return self._send(acts, now), events
         if moved:
             return self._takeover("you moved the stop", events)
         # after a profit: the stops are mine
-        want, base = stop_target(p.avg, p.n0, p.k, p.high, c)
+        want, base = stop_target(p.avg, p.size, p.k, p.high, c)
         acts = []
-        for leg in live:
+        for leg in (x for x in live if x["stop_id"] != "?"):  # (a stop placed but not seen yet waits a reading)
             mandatory = leg["stop"] < base - EPS
             if mandatory or (want - leg["stop"]) >= c["min_step"] - EPS:
                 acts.append(self._act("modify", id=leg["stop_id"], symbol=p.symbol, qty=1, price=want, leg=leg["entry_id"],
@@ -313,19 +404,28 @@ class SplitRules:
 
     def result(self, res: dict, now: float | None = None) -> tuple[list[dict], list[dict]]:
         now = now or time.time()
-        if self.entry and str(res.get("req")) == self.entry["req"]:
-            return self._entry_result(res)
+        rec = self._record(res.get("req"))
+        if rec is not None:
+            return self._entry_result(rec, res)
         a = self.inflight.pop(str(res.get("req")), None)
         if a is None:
             return [], []
         self.settle_until = now + self.cfg["settle_s"]
         p = self.plan
         if not res.get("ok"):
+            err = res.get("error") or "rejected by the broker"
+            if a.get("entry_req"):  # an unfilled entry buy wouldn't cancel: keep watching it, say so once
+                rec = self._record(a["entry_req"])
+                if rec is None or rec.get("cancel_warned"):
+                    return [], []
+                rec["cancel_warned"] = True
+                self._save()
+                return [], [event("Order failed", f"Sir, I couldn't cancel the unfilled entry order: {err}. "
+                                                  f"I'll keep trying, and manage it if it fills.", level="warn")]
             self.backoff_until = now + self.cfg["retry_s"]
             if a["cmd"] == "close" and p:
                 p.close_sent = False
                 self._save()
-            err = res.get("error") or "rejected by the broker"
             return [], [event("Order failed", f"Sir, I couldn't {a['what']}: {err}.", level="warn")]
         if a["cmd"] == "close":
             return [], [event("Time exit", f"{self._exit_time_text(now)}, sir. Closed you out at market.")]
@@ -342,14 +442,26 @@ class SplitRules:
         elif a["cmd"] == "cancel" and a.get("tp"):
             leg["tp_id"] = leg["tp"] = None
             self._save()
+            if a.get("then"):  # its target is gone: now the stop it was missing
+                return self._send([self._act(**a["then"])], now), []
+        elif a["cmd"] == "place":
+            leg["stop_id"], leg["stop"] = (str(res["id"]) if res.get("id") else "?"), a["price"]
+            self._save()
+            return [], [event("Stop placed", f"Stop placed at {p2(a['price'])} on the contract that had none.")]
         return [], []
 
-    def _entry_result(self, res: dict) -> tuple[list[dict], list[dict]]:
-        e = self.entry
+    def _record(self, req) -> dict | None:
+        """The entry (pending or lost track of) that an `enter` command's req belongs to."""
+        return next((r for r in ([self.entry] if self.entry else []) + self.lost if r["req"] == str(req)), None)
+
+    def _entry_result(self, e: dict, res: dict) -> tuple[list[dict], list[dict]]:
         ids = [str(i) if i else None for i in res.get("ids") or []]
         errors = [x for x in res.get("errors") or [] if x]
         if not res.get("ok") or not any(ids):
-            self.entry = None
+            if e is self.entry:
+                self.entry = None
+            else:
+                self.lost = [r for r in self.lost if r is not e]
             self._save()
             why = res.get("error") or (errors[0] if errors else "no order was placed")
             return [], [{"title": "Entry refused", "text": f"Entry refused: {why}.",
@@ -366,7 +478,7 @@ class SplitRules:
 
     def _pt_event(self, n: int, fill: dict, leg: dict) -> dict:
         p = self.plan
-        want, _ = stop_target(p.avg, p.n0, n, p.high, self.cfg)
+        want, _ = stop_target(p.avg, p.size, n, p.high, self.cfg)
         at = p2(fill.get("avg") or leg["tp"])
         if n == 1:
             rest = [x for x in p.live() if x["tp_id"]]
@@ -382,7 +494,9 @@ class SplitRules:
         self._save()
         return [], [*events, event("Rules off", f"Understood, sir: {why}. I've stepped back.", level="warn")]
 
-    def _drop_entry(self, text: str, title: str = "Entry unclear") -> tuple[list[dict], list[dict]]:
+    def _lose(self, text: str, title: str = "Entry unclear") -> tuple[list[dict], list[dict]]:
+        """Stop waiting on the entry (a new ticket may go), but keep watching for it for the rest of the day."""
+        self.lost.append(self.entry)
         self.entry = None
         self._save()
         return [], [event(title, text, level="warn")]
@@ -409,6 +523,7 @@ class SplitRules:
         if not isinstance(saved, dict):
             return
         self.entry = saved.get("entry")  # an entry under way: its own time limits apply
+        self.lost = list(saved.get("lost") or [])
         try:
             p = SplitPlan(**{k: v for k, v in (saved.get("plan") or {}).items() if k in SplitPlan.__dataclass_fields__})
         except TypeError:
@@ -451,5 +566,5 @@ class SplitRules:
 
     def _save(self) -> None:
         if self.store:
-            state = {"entry": self.entry, "plan": asdict(self.plan) if self.plan else None}
-            self.store.save(state if (self.entry or self.plan) else None)
+            state = {"entry": self.entry, "plan": asdict(self.plan) if self.plan else None, "lost": self.lost}
+            self.store.save(state if (self.entry or self.plan or self.lost) else None)

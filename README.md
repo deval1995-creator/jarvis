@@ -193,6 +193,8 @@ Known gaps:
 - If an entry's answer is lost and its take-profit or stop fills while Jarvis isn't watching, the
   trade is retired, not adopted. The brackets keep working at IBKR.
 - Once you take over a split trade, Jarvis no longer does the 15:30 exit.
+- A bracket stop that only becomes visible after a forced adoption (more than 13 s after the entry)
+  is read as your own sell order, and Jarvis steps back. The contract keeps its bracket stop at IBKR.
 
 ## What each part does
 

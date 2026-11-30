@@ -970,7 +970,7 @@ function renderRules(r) {
   }
   $("posbody").append(box);
 }
-const entering = (r) => `Entering… ${r.n0} × ${r.symbol || "contract"}`;
+const entering = (r) => `Entering… ${r.n0} × ${r.name || r.symbol || "contract"}`;
 
 // ---- the entry ticket: CALL / PUT preview, then Confirm (Jarvis places the split bracket) ----
 let tkSide = "call", tkQty = 3, tkCard = null, tkTimer = null, tkBuilt = false;

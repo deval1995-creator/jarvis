@@ -96,10 +96,11 @@ class SplitRules:
             targets = sorted((leg for leg in p.legs if leg["role"] != "runner"), key=lambda leg: RANK[leg["role"]])
             steps = [{"label": f"PT{RANK[leg['role']] + 1} {p2(leg['tp'])}", "done": leg["done"] == "tp"} for leg in targets]
             stop = min((leg["stop"] for leg in p.live() if leg["stop"] is not None), default=None)
-            return {"state": "armed", "mode": "split", "symbol": p.symbol, "n0": p.n0, "k": p.k, "steps": steps,
+            return {"state": "armed", "mode": "split", "symbol": p.symbol, "name": p.name, "n0": p.n0, "k": p.k, "steps": steps,
                     "stop": stop, "high": p.high or None, "trailing": trailing(p.avg, p.size, p.k, p.high, self.cfg)}
         if self.entry:
-            return {"state": "entering", "mode": "split", "symbol": self.entry["symbol"], "n0": self.entry["qty"], "k": 0,
+            return {"state": "entering", "mode": "split", "symbol": self.entry["symbol"],
+                    "name": self.entry.get("name") or self.entry["symbol"], "n0": self.entry["qty"], "k": 0,
                     "steps": [], "stop": None, "high": None, "trailing": False}
         return {"state": "off", "mode": "split"}
 

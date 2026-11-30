@@ -248,6 +248,7 @@ def test_fills_correct_prices_to_the_real_average():
     assert any("3.20" in t and "2.93" in t and "2.27" in t for t in texts(ev))
     pub = sr.public()
     assert pub["mode"] == "split" and pub["state"] == "armed" and pub["n0"] == 3 and pub["k"] == 0
+    assert pub["name"] == "QQQ 656 Call (today)"
     assert [s["label"] for s in pub["steps"]] == ["PT1 2.93", "PT2 3.20"] and pub["stop"] == 2.27
     assert sr.entry is None and b.rejected == [] and b.uncovered == []
     assert sorted(leg["role"] for leg in sr.plan.legs) == ["pt1", "pt2", "runner"]
@@ -394,6 +395,7 @@ def test_no_fill_in_5s_cancels_the_entry_and_clears():
     sr, b, ev = started(2)
     acts, _ = sr.step(b.snap(), T0 + 3)
     assert acts == [] and sr.public()["state"] == "entering"
+    assert sr.public()["name"] == "QQQ 656 Call (today)"
     acts, ev = sr.step(b.snap(), T0 + 5.5)
     assert [a["cmd"] for a in acts] == ["cancel", "cancel"] and all(a["entry_ids"] for a in acts)
     ev, now = run(sr, b, T0 + 5.5, acts, ev)

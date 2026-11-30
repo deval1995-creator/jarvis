@@ -1,0 +1,194 @@
+// Tests for the order commands and snapshot in tv/trades.mjs, run against a fake TradingView broker.
+// The page-side code (EXEC, SNAPSHOT) is read out of trades.mjs as text and run in a node:vm context;
+// no TradingView is needed.   node tests/js/entry.test.mjs   (exits non-zero on any failure)
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const SRC = readFileSync(new URL('../../tv/trades.mjs', import.meta.url), 'utf8');
+const between = (start) => {
+  const i = SRC.indexOf(start);
+  assert.ok(i >= 0, 'not found in trades.mjs: ' + start);
+  const rest = SRC.slice(i + start.length);
+  return rest.slice(0, rest.search(/`;\r?\n/));
+};
+const EXEC = new Function('cmd', 'allowed', 'return `' + between('const EXEC = (cmd, allowed) => `') + '`;');
+const SNAPSHOT = between('const SNAPSHOT = `');
+
+const SYM = 'OPRA:QQQ261130C656.0';
+
+function fakeBroker({ id = 'IBKR', positions = [], orders = [] } = {}) {
+  const b = {
+    positions_: positions, orders_: orders, placed: [], modified: [], subs: {},
+    metainfo: () => ({ id, title: id }),
+    connectionStatus: () => 1,
+    positions: async () => b.positions_,
+    orders: async () => b.orders_,
+    placeOrder: async (pre) => { b.placed.push(pre); return { orderId: 'n' + b.placed.length }; },
+    modifyOrder: async (o) => { b.modified.push(o); return true; },
+    cancelOrder: async () => true,
+    subscribeRealtime: (sym, fn) => { b.subs[sym] = fn; },
+    unsubscribeRealtime: (sym) => { delete b.subs[sym]; },
+  };
+  return b;
+}
+
+function page(b) {
+  const window = { TradingViewApi: { trading: () => ({ _activeBroker: b, _positionService: { find: () => null } }) } };
+  window.__jarvisTrades = { quotes: {}, subs: new Map(), timer: 0, ping() {} };  // as LISTEN leaves it
+  return vm.createContext({ window, setTimeout });
+}
+const exec = (ctx, cmd, allowed = ['ibkr', 'paper']) => vm.runInContext(EXEC(cmd, allowed), ctx);
+const snapshot = (ctx) => vm.runInContext(SNAPSHOT, ctx);
+const plain = (x) => JSON.parse(JSON.stringify(x));  // vm objects have another realm's prototypes
+
+const LEGS3 = [{ tp: 2.91, stop: 2.24 }, { tp: 3.17, stop: 2.24 }, { tp: null, stop: 2.24 }];
+const enter = (extra = {}) => ({ cmd: 'enter', req: 'r1', symbol: SYM, side: 1, legs: LEGS3, test_symbol: null, ...extra });
+
+const tests = {
+  async enter_places_one_bracket_per_leg() {
+    const b = fakeBroker();
+    const r = plain(await exec(page(b), enter()));
+    assert.deepEqual(r, { ok: true, ids: ['n1', 'n2', 'n3'], errors: [null, null, null] });
+    assert.equal(b.placed.length, 3);
+    for (const p of b.placed) {
+      assert.equal(p.symbol, SYM); assert.equal(p.side, 1); assert.equal(p.qty, 1); assert.equal(p.type, 2);
+      assert.equal(p.duration.type, 'DAY'); assert.equal(p.stopLoss, 2.24);
+    }
+    assert.equal(b.placed[0].takeProfit, 2.91);
+    assert.equal(b.placed[1].takeProfit, 3.17);
+    assert.ok(!('takeProfit' in b.placed[2]), 'the runner has no take-profit');
+  },
+
+  async enter_reports_each_leg_rejected_separately() {
+    const b = fakeBroker();
+    let n = 0;
+    b.placeOrder = async (pre) => { n++; if (n === 2) return false; b.placed.push(pre); return { orderId: 'n' + n }; };
+    const r = plain(await exec(page(b), enter()));
+    assert.deepEqual(r, { ok: true, ids: ['n1', null, 'n3'], errors: [null, 'rejected by the broker', null] });
+  },
+
+  async enter_refuses_when_in_position() {
+    const b = fakeBroker({ positions: [{ id: 'p', symbol: SYM, qty: 1, side: 1 }] });
+    const r = await exec(page(b), enter());
+    assert.equal(r.ok, false); assert.match(r.error, /position/);
+    assert.equal(b.placed.length, 0);
+  },
+
+  async enter_refuses_when_a_buy_is_working() {
+    for (const status of [6, 4]) {
+      const b = fakeBroker({ orders: [{ id: 'o', symbol: SYM, side: 1, type: 2, qty: 1, status }] });
+      const r = await exec(page(b), enter());
+      assert.equal(r.ok, false); assert.match(r.error, /working/);
+      assert.equal(b.placed.length, 0);
+    }
+  },
+
+  async enter_refuses_bad_symbol() {
+    for (const symbol of ['NASDAQ:QQQ', 'OPRA:SPY261130C600.0', 'OPRA:QQQ261130X656.0', 'COINBASE:SOLUSD']) {
+      const b = fakeBroker();
+      const r = await exec(page(b), enter({ symbol }));
+      assert.equal(r.ok, false, symbol); assert.equal(b.placed.length, 0);
+    }
+  },
+
+  async enter_refuses_four_legs() {
+    for (const legs of [[{ tp: null, stop: 2 }], [...LEGS3, { tp: null, stop: 2.24 }]]) {
+      const b = fakeBroker();
+      const r = await exec(page(b), enter({ legs }));
+      assert.equal(r.ok, false); assert.equal(b.placed.length, 0);
+    }
+  },
+
+  async enter_refuses_bad_prices_and_sells() {
+    for (const extra of [{ side: -1 }, { legs: [{ tp: 2.9, stop: 0 }, { tp: null, stop: 2 }] },
+                         { legs: [{ tp: 1.9, stop: 2 }, { tp: null, stop: 2 }] }]) {
+      const b = fakeBroker();
+      const r = await exec(page(b), enter(extra));
+      assert.equal(r.ok, false, JSON.stringify(extra)); assert.equal(b.placed.length, 0);
+    }
+  },
+
+  async enter_refuses_a_broker_not_allowed() {
+    const b = fakeBroker({ id: 'IBKR' });
+    const r = await exec(page(b), enter(), ['paper']);
+    assert.equal(r.ok, false); assert.match(r.error, /not allowed/);
+    assert.equal(b.placed.length, 0);
+  },
+
+  async test_symbol_only_on_paper() {
+    const sol = 'COINBASE:SOLUSD';
+    const paper = fakeBroker({ id: 'Paper' });
+    const r1 = plain(await exec(page(paper), enter({ symbol: sol, test_symbol: sol })));
+    assert.equal(r1.ok, true); assert.equal(paper.placed.length, 3);
+    const ibkr = fakeBroker({ id: 'IBKR' });
+    const r2 = await exec(page(ibkr), enter({ symbol: sol, test_symbol: sol }));
+    assert.equal(r2.ok, false); assert.equal(ibkr.placed.length, 0);
+    const paper2 = fakeBroker({ id: 'Paper' });  // the test symbol never lets a different symbol through
+    const r3 = await exec(page(paper2), enter({ symbol: 'COINBASE:BTCUSD', test_symbol: sol }));
+    assert.equal(r3.ok, false); assert.equal(paper2.placed.length, 0);
+  },
+
+  async modify_moves_a_bracket_tp() {
+    // three filled entries, each with its bracket: a stop on every contract, TPs on the first two
+    const kids = [];
+    for (const p of ['e1', 'e2', 'e3']) kids.push({ id: 's' + p, symbol: SYM, side: -1, type: 3, qty: 1, stopPrice: 2.24, status: 6, parentId: p, parentType: 1 });
+    kids.push({ id: 'te1', symbol: SYM, side: -1, type: 1, qty: 1, limitPrice: 2.91, status: 6, parentId: 'e1', parentType: 1 });
+    kids.push({ id: 'te2', symbol: SYM, side: -1, type: 1, qty: 1, limitPrice: 3.17, status: 6, parentId: 'e2', parentType: 1 });
+    kids.push({ id: 'plain', symbol: SYM, side: -1, type: 1, qty: 1, limitPrice: 4, status: 6 });
+    const b = fakeBroker({ positions: [{ id: 'p', symbol: SYM, qty: 3, side: 1 }], orders: kids.filter((o) => o.id !== 'plain') });
+    const ctx = page(b);
+    const r = plain(await exec(ctx, { cmd: 'modify', req: 'm', id: 'te1', symbol: SYM, qty: 1, price: 2.95, kind: 'limit' }));
+    assert.deepEqual(r, { ok: true, id: 'te1' });
+    assert.equal(b.modified.length, 1); assert.equal(b.modified[0].limitPrice, 2.95); assert.equal(b.modified[0].id, 'te1');
+    // a bracket's stop can still be moved: its own TP is the other side of the same bracket, not extra exposure
+    const r2 = plain(await exec(ctx, { cmd: 'modify', req: 'm2', id: 'se1', symbol: SYM, qty: 1, price: 2.3 }));
+    assert.equal(r2.ok, true); assert.equal(b.modified[1].stopPrice, 2.3);
+    // a limit that is not a bracket TP, or a stop asked to move as a limit, is refused
+    b.orders_ = kids;
+    for (const id of ['plain', 'se1']) {
+      const r3 = await exec(ctx, { cmd: 'modify', req: 'm3', id, symbol: SYM, qty: 1, price: 3, kind: 'limit' });
+      assert.equal(r3.ok, false, id);
+    }
+    assert.equal(b.modified.length, 2);
+  },
+
+  async plain_sells_still_may_not_exceed_the_position() {
+    const orders = [{ id: 's', symbol: SYM, side: -1, type: 3, qty: 1, stopPrice: 2, status: 6 },
+                    { id: 't', symbol: SYM, side: -1, type: 1, qty: 1, limitPrice: 3, status: 6 }];
+    const b = fakeBroker({ positions: [{ id: 'p', symbol: SYM, qty: 1, side: 1 }], orders });
+    const r = await exec(page(b), { cmd: 'modify', req: 'm', id: 's', symbol: SYM, qty: 1, price: 2.1 });
+    assert.equal(r.ok, false); assert.match(r.error, /more than/);
+    assert.equal(b.modified.length, 0);
+  },
+
+  async watch_adds_quotes_to_snapshot() {
+    const b = fakeBroker();
+    const ctx = page(b);
+    const before = plain(await snapshot(ctx));
+    assert.deepEqual(before.quotes, {});
+    assert.deepEqual(Object.keys(b.subs), []);
+    const r = plain(await exec(ctx, { cmd: 'watch', req: 'w', symbols: [SYM] }));
+    assert.equal(r.ok, true);
+    await snapshot(ctx);  // the snapshot loop subscribes
+    assert.deepEqual(Object.keys(b.subs).sort(), ['NASDAQ:QQQ', SYM]);
+    b.subs[SYM](SYM, { bid: 2.6, ask: 2.64 });
+    b.subs['NASDAQ:QQQ']('NASDAQ:QQQ', { trade: 655.8, bid: 655.79, ask: 655.81 });
+    const s = plain(await snapshot(ctx));
+    assert.deepEqual(s.quotes, { [SYM]: { bid: 2.6, ask: 2.64, last: null }, 'NASDAQ:QQQ': { bid: 655.79, ask: 655.81, last: 655.8 } });
+    // a new watch replaces the set; QQQ stays
+    await exec(ctx, { cmd: 'watch', req: 'w2', symbols: ['OPRA:QQQ261130P655.0'] });
+    const s2 = plain(await snapshot(ctx));
+    assert.deepEqual(Object.keys(b.subs).sort(), ['NASDAQ:QQQ', 'OPRA:QQQ261130P655.0']);
+    assert.deepEqual(Object.keys(s2.quotes).sort(), ['NASDAQ:QQQ', 'OPRA:QQQ261130P655.0']);
+  },
+};
+
+let failed = 0;
+for (const [name, fn] of Object.entries(tests)) {
+  try { await fn(); console.log('ok   ' + name); }
+  catch (e) { failed++; console.log('FAIL ' + name + '\n     ' + String(e.message).split('\n').join('\n     ')); }
+}
+console.log(failed ? failed + ' failed' : 'all passed');
+process.exit(failed ? 1 : 0);

@@ -141,7 +141,9 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
   if (cmd.cmd === 'cancel') {  // cancelling a sell order only ever reduces risk; allowed with or without a position
     const o = find(cmd.id);
     if (!o) return { ok: true, note: 'already gone' };
-    if (o.symbol !== cmd.symbol || o.side !== -1) return { ok: false, error: 'not a sell order on ' + cmd.symbol };
+    // a BUY only when it's one of the rules' own unfilled entry orders (ids from the enter result)
+    const entry = o.side === 1 && Array.isArray(cmd.entry_ids) && cmd.entry_ids.map(String).includes(String(o.id));
+    if (o.symbol !== cmd.symbol || (o.side !== -1 && !entry)) return { ok: false, error: 'not a sell order or my entry on ' + cmd.symbol };
     const r = await b.cancelOrder(o.id);
     return { ok: r !== false };
   }

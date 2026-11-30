@@ -223,6 +223,23 @@ const tests = {
     assert.equal(b.modified.length, 0);
   },
 
+  async cancel_takes_a_buy_only_when_it_is_one_of_my_entry_orders() {
+    const orders = [{ id: 'e1', symbol: SYM, side: 1, type: 2, qty: 1, status: 6 },
+                    { id: 'his', symbol: SYM, side: 1, type: 1, qty: 1, limitPrice: 2, status: 6 }];
+    const b = fakeBroker({ orders });
+    const cancelled = [];
+    b.cancelOrder = async (id) => { cancelled.push(id); return true; };
+    const ctx = page(b);
+    const ok = plain(await exec(ctx, { cmd: 'cancel', req: 'c1', id: 'e1', symbol: SYM, entry_ids: ['e1', 'e2'] }));
+    assert.equal(ok.ok, true);
+    for (const cmd of [{ id: 'his', entry_ids: ['e1', 'e2'] }, { id: 'e1' }, { id: 'e1', entry_ids: 'e1' },
+                       { id: 'e1', entry_ids: ['e1'], symbol: 'OPRA:QQQ261130P655.0' }]) {
+      const r = await exec(ctx, { cmd: 'cancel', req: 'c2', symbol: SYM, ...cmd });
+      assert.equal(r.ok, false, JSON.stringify(cmd));
+    }
+    assert.deepEqual(cancelled, ['e1']);
+  },
+
   async watch_adds_quotes_to_snapshot() {
     const b = fakeBroker();
     const ctx = page(b);

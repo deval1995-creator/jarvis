@@ -123,15 +123,16 @@ class Broker:
             return r
         raise AssertionError(f"unknown command {a}")
 
-    def fill_entries(self, which=None, avg=2.66, no_stop=()):
-        """The entry orders fill (all, or the given leg indexes), at TradingView's average `avg`.
+    def fill_entries(self, which=None, avg=2.66, no_stop=(), at=T0 + 1):
+        """The entry orders fill (all, or the given leg indexes), at TradingView's average `avg`, at time `at`.
         Legs in `no_stop` show no bracket stop (only their TP, if they have one)."""
         entries = [oid for oid, o in self.orders.items() if o["side"] == "buy"]
         for i, oid in enumerate(entries):
             if which is not None and i not in which:
                 continue
             del self.orders[oid]
-            self.fills.append({"id": oid, "symbol": SYM, "side": "buy", "avg": avg, "type": "market", "qty": 1, "filled": 1})
+            self.fills.append({"id": oid, "symbol": SYM, "side": "buy", "avg": avg, "type": "market", "qty": 1, "filled": 1,
+                               "time": at * 1000})
             self.qty += 1
             leg = self.legs[oid]
             if i not in no_stop:
@@ -652,7 +653,7 @@ def test_watcher_adopts_a_lost_entry_when_its_fills_show():
     b.apply(enter_cmd(e))
     asyncio.run(w.handle(b.snap()))
     assert w.pending_entry is None and w.split.lost and w.status()["rules"]["state"] == "off"
-    b.fill_entries()
+    b.fill_entries(at=e["sent_at"] + 1)
     asyncio.run(w.handle(b.snap()))
     assert w.status()["rules"]["mode"] == "split" and w.status()["rules"]["state"] == "armed"
     assert [c for c in sent if c["cmd"] == "modify"]
@@ -669,3 +670,68 @@ def test_a_lost_entry_never_adopts_his_own_later_buy():
     assert acts == [] and sr.plan is None
     sr.expect(entry(2, req="enter-2"))                  # a new confirmed entry ends the old record
     assert sr.lost == []
+
+
+# ---------- a lost entry adopts only its own contracts ----------
+
+def his_buy(b, qty=2, at=T0 + 1800, avg=3.10):
+    """Deval buys the same contract himself later the same day."""
+    b.qty, b.avg, b.bid = qty, avg, avg
+    b.fills.append({"id": "his", "symbol": SYM, "side": "buy", "avg": avg, "type": "market", "qty": qty, "filled": qty,
+                    "time": at * 1000})
+
+
+def test_a_lost_entry_that_closed_never_adopts_his_later_trade():
+    for answered in (False, True):                      # without ids, and with the late answer's ids
+        sr, b, res = given_up(2)
+        if answered:
+            sr.result(res, T0 + 20)
+        b.fill_entries()                                # its fills, during the outage...
+        b.qty = 0
+        b.orders.clear()                                # ...and stopped out before Jarvis saw a reading
+        acts, ev = sr.step(b.snap(), T0 + 300)          # flat, with the entry's fills: it's over
+        assert acts == [] and sr.plan is None and sr.lost == []
+        his_buy(b)
+        acts, ev = sr.step(b.snap(), T0 + 1810)
+        assert acts == [] and sr.plan is None and not any("You're in" in t for t in texts(ev))
+
+
+def test_a_lost_entry_never_adopts_a_position_it_did_not_see_close():
+    """Jarvis is down while the entry fills, closes, and he buys the contract again: in doubt, it doesn't adopt."""
+    for answered in (False, True):
+        sr, b, res = given_up(2)
+        if answered:
+            sr.result(res, T0 + 20)
+        b.fill_entries()
+        b.qty = 0
+        b.orders.clear()
+        his_buy(b)                                      # the first reading Jarvis sees: his 2-lot
+        acts, ev = sr.step(b.snap(), T0 + 1810)
+        assert acts == [] and sr.plan is None and sr.lost == [] and not any("You're in" in t for t in texts(ev))
+        assert not b.orders
+
+
+def test_a_lost_entry_ignores_buys_without_a_time():
+    sr, b, res = given_up(2)
+    b.fill_entries()
+    for f in b.fills:
+        f["time"] = None                                # can't tell when they filled: not provably the entry's
+    acts, ev = sr.step(b.snap(), T0 + 30)
+    assert acts == [] and sr.plan is None
+
+
+def test_watcher_offers_the_rules_for_his_trade_after_a_lost_entry():
+    w, sent = watcher()
+    b = Broker()
+    e = {**entry(2), "sent_at": time.time() - 600}
+    w.split.expect(e)
+    b.apply(enter_cmd(e))                               # never answered
+    w.split.step(b.snap(), e["sent_at"] + 14)
+    assert w.split.lost
+    b.fill_entries(at=e["sent_at"] + 1)
+    b.qty = 0
+    b.orders.clear()
+    his_buy(b, at=time.time() - 10)
+    asyncio.run(w.handle(b.snap()))
+    assert w.split.plan is None and w.status()["rules"]["state"] == "offered"
+    assert not [c for c in sent if c["cmd"] != "watch"]

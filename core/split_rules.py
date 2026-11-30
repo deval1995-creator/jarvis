@@ -181,6 +181,15 @@ class SplitRules:
                 return self._lose("Sir, I can't see the entry's fills yet. I'm watching for them: anything it bought, "
                                   "I'll manage.")
             return [], []
+        if rec is not self.entry:  # lost track of: adopt only contracts that are provably this entry's own
+            why = self._not_its_own(rec, snap, filled, held)
+            if why:
+                self.lost = [r for r in self.lost if r is not rec]
+                self._save()
+                if held <= 0:
+                    return [], [event("Entry over", f"The entry I lost track of is over ({why}).", speak=False)]
+                return [], [event("Entry over", f"Sir, the position in {rec.get('name') or sym} isn't the entry I lost "
+                                                f"track of ({why}), so it's not under my rules.", level="warn")]
         if pos is None or pos["side"] != "long":
             return [], []
         if (held == len(filled) and all(self._child(snap, i, "stop") for i in filled)) or overdue or past:
@@ -189,13 +198,34 @@ class SplitRules:
 
     def _filled(self, rec: dict, snap: dict) -> list[str]:
         """The entry's orders that filled: by their ids, or (no answer from the enter command) the buys on its
-        symbol within a minute of sending it (market orders fill at once; a later buy is his own)."""
+        symbol within a minute of sending it (market orders fill at once; a later buy, or one whose time
+        isn't known, isn't provably the entry's)."""
         buys = [f for f in snap.get("fills") or [] if f.get("symbol") == rec["symbol"] and f.get("side") == "buy"]
         if rec.get("ids") is not None:
             got = {str(f.get("id")) for f in buys}
             return [i for i in rec["ids"] if i and i in got]
         since, until = (rec["sent_at"] - 5) * 1000, (rec["sent_at"] + 60) * 1000
-        return [str(f["id"]) for f in buys if f.get("time") is None or since <= f["time"] <= until][:len(rec["legs"])]
+        return [str(f["id"]) for f in buys if f.get("time") is not None and since <= f["time"] <= until][:len(rec["legs"])]
+
+    @staticmethod
+    def _not_its_own(rec: dict, snap: dict, filled: list[str], held: float) -> str | None:
+        """Why the position can't be shown to come from this lost entry's own orders (None when it can)."""
+        if held <= 0:
+            return "its contracts have closed"
+        if held > len(filled):
+            return "more is held than it bought"
+        fills = [f for f in snap.get("fills") or [] if f.get("symbol") == rec["symbol"]]
+        times = [f.get("time") for f in fills if f.get("side") == "buy" and str(f.get("id")) in filled]
+        start = min(times) if times and None not in times else None
+
+        def since(f: dict) -> bool:  # after the entry's fills, or can't tell
+            return start is None or f.get("time") is None or f["time"] >= start
+
+        if any(f.get("side") == "buy" and str(f.get("id")) not in filled and since(f) for f in fills):
+            return "another buy came after it"
+        if any(f.get("side") == "sell" and since(f) for f in fills):
+            return "contracts were sold since"
+        return None
 
     def _sent_leg(self, rec: dict, i: str, tp: dict | None) -> dict:
         """The leg as sent (its role and ask-based prices); without ids, told apart by its TP's price."""

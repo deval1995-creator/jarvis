@@ -3,8 +3,8 @@
 `tv/trades.mjs` streams TradingView's broker connection (Interactive Brokers): open
 positions, working orders, today's fills and the daily P&L. This module turns those
 readings into the HUD's Position panel and entry / exit announcements (written and
-spoken). Orders are only ever sent by the trade rules (core/trade_rules.py), and only
-after Deval arms them for a trade.
+spoken). Orders are only ever sent by the trade rules (core/trade_rules.py), after Deval
+arms them for a trade, and by the HUD's entry ticket (core/trade_entry.py), only on his Confirm.
 
 When it can't see your account (TradingView closed, broker disconnected), the panel
 says so; it never shows "flat" for a blind spot.
@@ -13,6 +13,7 @@ says so; it never shows "flat" for a blind spot.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -279,10 +280,17 @@ class TradeWatcher:
 
     def __init__(self, broadcast: Callable[[dict], Awaitable[None]] | None = None,
                  announce: Callable[..., Awaitable[None]] | None = None, rules=None):
+        from core.trade_entry import TicketDesk
         from core.trade_rules import RuleBook
 
         self.tracker = Tracker()
         self.rules = rules or RuleBook()
+        self.desk = TicketDesk(self.rules.cfg)  # the HUD's entry ticket (core/trade_entry.py)
+        self.pending_entry: dict | None = None  # a confirmed entry not yet resolved
+        self.snap: dict = {"status": "starting"}  # the latest reading, whatever it says
+        self.watching: list[str] | None = None  # what the `watch` command last asked to quote
+        self.watch_sent_at = 0.0
+        self._watch_req = itertools.count(1)
         self.broadcast = broadcast
         self.announce = announce
         self.proc: asyncio.subprocess.Process | None = None
@@ -296,12 +304,17 @@ class TradeWatcher:
         return s
 
     async def handle(self, snap: dict) -> None:
+        if snap.get("type") == "result" and str(snap.get("req", "")).startswith(("enter-", "watch-")):
+            await self._entry_result(snap)
+            return
         before = json.dumps(self._public(), sort_keys=True, default=str)
         if snap.get("type") == "result":  # an order command answered
             log.info("trade rules: result %s", snap)
             actions, rule_events = self.rules.result(snap)
             events = []
         else:
+            self.snap = snap
+            await self._watch(snap)
             managed = self.rules.plan.symbol if self.rules.plan else None
             actions, rule_events = self.rules.step(snap)
             events = self.tracker.update(snap)
@@ -337,14 +350,66 @@ class TradeWatcher:
             await self.broadcast({"type": "position", **self.status()})
         return {"ok": err is None, "error": err, "rules": self.rules.public()}
 
+    async def ticket(self, side, qty, stop_pct, now: float | None = None) -> dict:
+        """The HUD's entry ticket: a preview with a single-use token (core/trade_entry.py)."""
+        return self.desk.preview(side, qty, stop_pct, self.snap, now or time.time(), pending=self.pending_entry)
+
+    async def confirm_ticket(self, token: str, now: float | None = None) -> dict:
+        """Deval clicked Confirm: every rule is checked again on the latest reading, then the entry goes out."""
+        cmd, err = self.desk.confirm(token, self.snap, now or time.time(), pending=self.pending_entry)
+        if err:
+            return {"ok": False, "error": err}
+        self.pending_entry = self.desk.entry  # the split rules (Task 3) take it from here
+        log.info("trade entry: %s", cmd)
+        try:
+            await self.send(cmd)
+        except Exception as e:
+            log.exception("couldn't send the entry")
+            self.pending_entry = None
+            return {"ok": False, "error": f"The trade watcher isn't running ({e})."}
+        return {"ok": True, "error": None}
+
+    async def send(self, cmd: dict) -> None:
+        """Write one command line to tv/trades.mjs. Raises if the watcher isn't running."""
+        if not (self.proc and self.proc.stdin):
+            raise RuntimeError("no watcher process")
+        self.proc.stdin.write((json.dumps(cmd) + "\n").encode())
+        await self.proc.stdin.drain()
+
+    async def _watch(self, snap: dict) -> None:
+        """Keep tv/trades.mjs quoting today's ATM call and put (and QQQ), so the ticket is instant."""
+        now = snap["at"] / 1000 if isinstance(snap.get("at"), (int, float)) else time.time()
+        want = self.desk.watch_symbols(snap, now)
+        if want is None:
+            return
+        lost = "NASDAQ:QQQ" not in (snap.get("quotes") or {}) and now - self.watch_sent_at > 5  # e.g. TradingView reloaded
+        if want == self.watching and not lost:
+            return
+        self.watching, self.watch_sent_at = want, now
+        try:
+            await self.send({"cmd": "watch", "req": f"watch-{next(self._watch_req)}", "symbols": want})
+        except Exception:
+            log.exception("couldn't send the watch list")
+            self.watching = None
+
+    async def _entry_result(self, res: dict) -> None:
+        log.info("trade entry: result %s", res)
+        if str(res.get("req")).startswith("watch-"):
+            if not res.get("ok"):
+                self.watching = None  # ask again on the next reading
+            return
+        if self.pending_entry and res.get("req") == self.pending_entry["req"] and not res.get("ok"):
+            self.pending_entry = None  # nothing was placed
+            why = res.get("error") or "no order was placed"
+            await self._say({"title": "Entry refused", "text": f"Entry refused: {why}.",
+                             "say": f"Sir, the entry was refused: {why}.", "level": "warn"})
+
     async def _send(self, actions: list[dict]) -> None:
         for a in actions:
             log.info("trade rules: %s", a)
             line = {k: v for k, v in a.items() if k in ("cmd", "req", "symbol", "kind", "qty", "price", "id")}
             try:
-                assert self.proc and self.proc.stdin
-                self.proc.stdin.write((json.dumps(line) + "\n").encode())
-                await self.proc.stdin.drain()
+                await self.send(line)
             except Exception as e:
                 log.exception("couldn't send an order command")
                 more_a, more_e = self.rules.result({"req": a["req"], "ok": False, "error": f"watcher not running ({e})"})
@@ -366,6 +431,7 @@ class TradeWatcher:
         backoff = 5
         while True:
             started = time.time()
+            self.watching = None  # a new watcher process: send the watch list again
             try:
                 self.proc = await asyncio.create_subprocess_exec(
                     "node", str(WATCHER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,

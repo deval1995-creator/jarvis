@@ -602,15 +602,7 @@ class RuleBook:
         return t is not None and datetime.fromtimestamp(now, ET) >= t
 
     def _exit_dt(self, now: float) -> datetime | None:
-        d = datetime.fromtimestamp(now, ET)
-        if self.cfg.get("exit_at"):
-            hh, mm = map(int, self.cfg["exit_at"].split(":"))
-            return d.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        close = market_close(d.date())
-        if not close:
-            return None
-        hh, mm = map(int, close.split(":"))
-        return d.replace(hour=hh, minute=mm, second=0, microsecond=0) - timedelta(minutes=self.cfg["exit_before_close_min"])
+        return exit_dt(self.cfg, now)
 
     def _exit_time_text(self, now: float | None = None) -> str:
         t = self._exit_dt(now or time.time())
@@ -644,6 +636,19 @@ class RuleBook:
     def _save(self) -> None:
         if self.store:
             self.store.save(asdict(self.plan) if self.plan else None)
+
+
+def exit_dt(cfg: dict, now: float) -> datetime | None:
+    """Today's time exit (ET): the config's "exit_at", else 30 min before the close; None when the market is shut."""
+    d = datetime.fromtimestamp(now, ET)
+    if cfg.get("exit_at"):
+        hh, mm = map(int, cfg["exit_at"].split(":"))
+        return d.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    close = market_close(d.date())
+    if not close:
+        return None
+    hh, mm = map(int, close.split(":"))
+    return d.replace(hour=hh, minute=mm, second=0, microsecond=0) - timedelta(minutes=cfg["exit_before_close_min"])
 
 
 def sell_price(pos: dict) -> float | None:

@@ -69,6 +69,16 @@ class AutoApproveIn(BaseModel):
     enabled: bool
 
 
+class TicketIn(BaseModel):
+    side: str = Field(max_length=10)       # "call" | "put"
+    qty: int                               # 2 or 3 (checked by the ticket)
+    stop_pct: float = 15                   # stop this % below the ask
+
+
+class ConfirmIn(BaseModel):
+    token: str = Field(max_length=200)
+
+
 class Hub:
     """Fans turn events out to every connected window, so they stay in sync."""
 
@@ -530,6 +540,15 @@ def create_app(
         if action not in ("arm", "disarm", "decline"):
             raise HTTPException(status_code=404, detail="arm, disarm or decline")
         return await trades.rules_action(action)
+
+    # The HUD's entry ticket: the only way Jarvis buys (core/trade_entry.py). No Claude tool can reach it.
+    @app.post("/api/trade_ticket", dependencies=[Depends(require_token)])
+    async def trade_ticket(body: TicketIn) -> dict:
+        return await trades.ticket(body.side, body.qty, body.stop_pct)
+
+    @app.post("/api/trade_ticket/confirm", dependencies=[Depends(require_token)])
+    async def trade_ticket_confirm(body: ConfirmIn) -> dict:
+        return await trades.confirm_ticket(body.token)
 
     @app.get("/api/routines", dependencies=[Depends(require_token)])
     async def list_routines() -> list[dict]:

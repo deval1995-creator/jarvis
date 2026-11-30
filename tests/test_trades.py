@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from core import trades as tr
 
@@ -137,7 +138,8 @@ def test_entry_asks_to_arm_and_arming_sends_no_orders():
     assert w.status()["rules"]["state"] == "offered"
     res = asyncio.run(w.rules_action("arm"))
     assert res["ok"] and w.status()["rules"]["state"] == "armed"
-    assert lines == []  # nothing rests beside his stop: IBKR would refuse it; PT1 is taken when the bid gets there
+    orders = [x for x in lines if json.loads(x)["cmd"] != "watch"]  # `watch` only streams the ticket's quotes
+    assert orders == []  # nothing rests beside his stop: IBKR would refuse it; PT1 is taken when the bid gets there
 
 
 def test_live_broker_is_not_asked_to_arm():

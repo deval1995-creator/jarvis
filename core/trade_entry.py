@@ -7,9 +7,11 @@ at-the-money QQQ option (strike nearest QQQ's last price) and is priced from its
     risk = (ask - stop) x contracts x 100
 
 A preview hands back a single-use token that lasts 10 s and is bound to that preview (symbol,
-contracts, stop). Confirm re-checks every rule against the latest reading, then builds the
-`enter` command for tv/trades.mjs: one market order per contract, each with its own stop, the
-first with PT1 as its take-profit, the second (of 3) with PT2, the last (the runner) stop only.
+contracts, stop %). Confirm re-checks every rule against the latest reading, prices the legs
+again from the ask then with the same percentages (refused if the ask moved more than 5% from the
+preview's), then builds the `enter` command for tv/trades.mjs: one market order per contract,
+each with its own stop, the first with PT1 as its take-profit, the second (of 3) with PT2, the
+last (the runner) stop only.
 Everything is checked here in Python. tv/trades.mjs re-checks all of it before it places
 anything, except the confirm token: only Python sees the HUD, so the token is checked here alone.
 
@@ -31,6 +33,7 @@ from core.trades import contract
 
 QQQ = "NASDAQ:QQQ"
 TOKEN_TTL_S = 10.0     # a preview's token is good for this long, once
+ASK_MOVE = 0.05        # confirm refuses if the ask moved more than this (a fraction) since the preview
 FRESH_S = 25.0         # a reading older than this is too old to buy on (the watcher re-sends every 20 s)
 STOP_PCT = (1, 50)     # the stop % the ticket accepts
 SIDES = ("call", "put")
@@ -82,12 +85,9 @@ class TicketDesk:
         ask = self._ask(symbol, snap)
         if ask is None:
             return {"error": f"No price for {self._name(symbol)} yet. Try again in a moment."}
-        tick = self.cfg["tick"]
-        stop = up(ask * (1 - stop_pct / 100), tick)
+        stop, pt1, pt2 = self._prices(ask, qty, stop_pct)
         if stop >= ask:
             return {"error": "That stop is at the ask; widen it."}
-        pt1 = up(ask * (1 + self.cfg["pt1"]), tick)
-        pt2 = up(ask * (1 + self.cfg["pt2"]), tick) if qty == 3 else None
         token = secrets.token_urlsafe(16)
         t = {"token": token, "symbol": symbol, "name": self._name(symbol), "qty": qty, "ask": ask, "stop": stop,
              "pt1": pt1, "pt2": pt2, "risk": round((ask - stop) * qty * 100, 2)}
@@ -106,18 +106,22 @@ class TicketDesk:
             return None, err
         if symbol != t["symbol"]:
             return None, f"The at-the-money strike moved to {self._name(symbol)}. Preview again."
+        # his choice was percentages: price the legs from the ask now, unless it moved too far from the card he saw
         ask = self._ask(symbol, snap)
-        if ask is None or ask <= t["stop"]:
-            return None, "The price moved to the stop. Preview again."
-        legs = [("pt1", t["pt1"])] + ([("pt2", t["pt2"])] if t["qty"] == 3 else []) + [("runner", None)]
+        if ask is None or abs(ask - t["ask"]) > ASK_MOVE * t["ask"] + 1e-9:
+            return None, "Price moved, preview again."
+        stop, pt1, pt2 = self._prices(ask, t["qty"], t["stop_pct"])
+        if stop >= ask:
+            return None, "Price moved, preview again."
+        legs = [("pt1", pt1)] + ([("pt2", pt2)] if t["qty"] == 3 else []) + [("runner", None)]
         req = f"enter-{next(self._req)}"
         x = exit_dt(self.cfg, now)
         cmd = {"cmd": "enter", "req": req, "symbol": symbol, "side": 1,
-               "legs": [{"tp": tp, "stop": t["stop"]} for _, tp in legs],
+               "legs": [{"tp": tp, "stop": stop} for _, tp in legs],
                "test_symbol": self._test_symbol(snap), "exit_by": int(x.timestamp() * 1000) if x else None}
         self.entry = {"symbol": symbol, "name": t["name"], "qty": t["qty"],
-                      "legs": [{"role": role, "tp": tp, "stop": t["stop"]} for role, tp in legs],
-                      "stop_pct": t["stop_pct"], "ask": t["ask"], "sent_at": now, "req": req}
+                      "legs": [{"role": role, "tp": tp, "stop": stop} for role, tp in legs],
+                      "stop_pct": t["stop_pct"], "ask": ask, "sent_at": now, "req": req}
         return cmd, None
 
     def watch_symbols(self, snap: dict, now: float) -> list[str] | None:
@@ -130,6 +134,14 @@ class TicketDesk:
         day = datetime.fromtimestamp(now, ET).date()
         atm = [atm_symbol(s, last, day) for s in SIDES] if isinstance(last, (int, float)) and last > 0 else []
         return atm + ([test] if test else [])
+
+    def _prices(self, ask: float, qty: int, stop_pct: float) -> tuple[float, float, float | None]:
+        """(stop, PT1, PT2 or None) from an ask: the stop % below it, the config's PT1/PT2 % above it."""
+        tick = self.cfg["tick"]
+        stop = up(ask * (1 - stop_pct / 100), tick)
+        pt1 = up(ask * (1 + self.cfg["pt1"]), tick)
+        pt2 = up(ask * (1 + self.cfg["pt2"]), tick) if qty == 3 else None
+        return stop, pt1, pt2
 
     # ---------- the rules ----------
 

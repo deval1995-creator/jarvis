@@ -177,6 +177,8 @@ these hold. Python checks all of them. Node checks them again before sending, ex
 token, which only Python can see (Node never sees the HUD):
 
 - You clicked **Confirm** on the HUD within 10 s of the card appearing. The token is single-use.
+- The ask hasn't moved more than 5% since the card. If it moved less, the stop and targets are
+  priced again from the ask at Confirm, with the same percentages.
 - QQQ options, today's expiry, 2 or 3 contracts, long only.
 - Between 09:30 and the exit time.
 - No other QQQ option position and no working entry order.

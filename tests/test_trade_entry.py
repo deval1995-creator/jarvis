@@ -180,6 +180,35 @@ def test_confirm_refuses_when_the_ask_fell_to_the_stop():
     assert cmd is None and err
 
 
+def test_confirm_rebuilds_the_legs_from_the_ask_now():
+    """His choice was percentages: the stop and targets follow an ask that moved a little since the preview."""
+    d = TicketDesk(CFG)
+    t = d.preview("call", 3, 15, snap(), NOW)          # ask 2.64: stop 2.25, PT1 2.91, PT2 3.17
+    cmd, err = d.confirm(t["token"], snap(ask=2.72), NOW + 1)  # +3%
+    assert err is None
+    assert cmd["legs"] == [{"tp": 3.00, "stop": 2.32}, {"tp": 3.27, "stop": 2.32}, {"tp": None, "stop": 2.32}]
+    e = d.entry
+    assert e["ask"] == 2.72 and e["stop_pct"] == 15
+    assert e["legs"] == [{"role": "pt1", "tp": 3.00, "stop": 2.32}, {"role": "pt2", "tp": 3.27, "stop": 2.32},
+                         {"role": "runner", "tp": None, "stop": 2.32}]
+    t = d.preview("call", 2, 12, snap(), NOW)
+    cmd, err = d.confirm(t["token"], snap(ask=2.6136), NOW + 1)  # -1%, the 12% stop he picked
+    assert err is None and cmd["legs"] == [{"tp": up(2.6136 * 1.1, 0.01), "stop": up(2.6136 * 0.88, 0.01)},
+                                           {"tp": None, "stop": up(2.6136 * 0.88, 0.01)}]
+
+
+def test_confirm_refuses_when_the_ask_moved_more_than_5_percent():
+    for ask in (2.80, 2.48):                              # +6%, -6%
+        d = TicketDesk(CFG)
+        t = d.preview("call", 3, 15, snap(), NOW)
+        assert d.confirm(t["token"], snap(ask=ask), NOW + 1) == (None, "Price moved, preview again.")
+        assert d.entry is None
+    d = TicketDesk(CFG)
+    t = d.preview("call", 2, 15, snap(), NOW)
+    cmd, err = d.confirm(t["token"], snap(ask=2.772), NOW + 1)  # exactly +5%: still his card
+    assert err is None and cmd["legs"][0] == {"tp": 3.05, "stop": 2.36}
+
+
 def test_paper_test_symbol_only_on_paper():
     cfg = {**CFG, "entry_test_symbol": "COINBASE:SOLUSD"}
     quotes = {"NASDAQ:QQQ": {"last": 656.4}, "COINBASE:SOLUSD": {"bid": 199.0, "ask": 200.0, "last": 199.5},

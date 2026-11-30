@@ -136,8 +136,10 @@ Safety rules:
   there is exactly one stop, sized to your position, and no profit order rests beside it. When the
   bid reaches a target, the stop is changed in one step (one contract fewer, raised to its next
   level) and that contract is sold at market. Both Python and Node check the total before sending.
-- **Replacing a stop.** A stop the broker won't change (a bracket child) is cancelled and then
-  replaced, a gap of a fraction of a second. If the replacement is refused, the old stop is put back.
+- **Your bracket stop.** When you arm, your bracket stop is cancelled and a plain stop goes in at
+  the same price, so Jarvis can change it in one step later. That's a gap of about 0.3 s without a
+  stop, chosen to happen at a calm moment rather than at PT1. If the new stop is refused it tries
+  once more, then tells you out loud that you have no stop.
 - **Takeover.** If you change the position or the orders yourself, the rules step back. If you
   hold fewer contracts than your stop covers, they shrink the stop to match.
 

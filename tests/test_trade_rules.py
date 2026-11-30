@@ -144,17 +144,47 @@ def stops(b):
     return [o for o in b.orders.values() if o["type"] == "stop"]
 
 
-def test_arming_sends_nothing_and_keeps_his_bracket_stop():
-    """Monday's failure: arming placed a second stop and a PT1 limit beside his bracket stop; IBKR refused both."""
+def test_arming_swaps_his_bracket_stop_cancel_first():
+    """Monday's failure: arming placed a second stop and a PT1 limit beside his bracket stop; IBKR refused both.
+    Now his bracket stop is cancelled, then a plain stop goes in at the same price; nothing else rests."""
     b = Broker(2, avg=3.84, stop=3.61, broker_id="IBKR")
     book = tr.RuleBook({**tr.DEFAULTS, "brokers": ["ibkr"]})
     book.step(b.snap(), T0)
     acts, events, err = book.arm(T0)
-    assert err is None and acts == []
+    assert err is None and [a["cmd"] for a in acts] == ["cancel"]
     assert texts(events) == ["Armed, sir. PT1 at 4.23, then I trail the runner."]
+    events, now = run(book, b, T0, acts)
     [s] = stops(b)
-    assert (s["qty"], s["stop"], s["parent"]) == (2, 3.61, "entry")
-    assert b.rejected == []
+    assert (s["qty"], s["stop"], s["parent"]) == (2, 3.61, None)
+    assert not [o for o in b.orders.values() if o["type"] != "stop"] and b.rejected == []
+    assert any("plain stop" in t for t in texts(events))
+    b.move(4.23)                                    # PT1: one change to that same stop, then the sale
+    events, now = run(book, b, now)
+    [s2] = stops(b)
+    assert s2["id"] == s["id"] and (s2["qty"], s2["stop"]) == (1, 3.87) and b.qty == 1
+
+
+def test_swap_refused_once_is_retried():
+    b = Broker(2)
+    b.reject_stops = 1
+    book = tr.RuleBook(dict(tr.DEFAULTS))
+    book.step(b.snap(), T0)
+    acts, events, _ = book.arm(T0)
+    events, now = run(book, b, T0, acts, events)
+    [s] = stops(b)
+    assert (s["qty"], s["stop"], s["parent"]) == (2, 3.20, None)
+    assert any("Trying again" in t for t in texts(events))
+
+
+def test_swap_refused_twice_says_he_has_no_stop():
+    b = Broker(2)
+    b.reject_stops = 2
+    book = tr.RuleBook(dict(tr.DEFAULTS))
+    book.step(b.snap(), T0)
+    acts, events, _ = book.arm(T0)
+    events, now = run(book, b, T0, acts, events)
+    assert not stops(b)
+    assert any(t.startswith("Sir, you have no stop") and "3.20" in t for t in texts(events))
 
 
 def test_three_contracts_full_run():

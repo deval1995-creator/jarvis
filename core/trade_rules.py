@@ -14,9 +14,10 @@ rejects any that could leave him short ("THIS ACCOUNT MAY NOT HOLD UNCOVERED OPT
 So Jarvis keeps exactly ONE stop, covering exactly what he holds, and never rests profit orders
 beside it. A profit target is taken when the bid reaches it: first the stop is changed in one
 step (one contract fewer, raised to its next level), then that contract is sold at market. The
-sell orders never add up to more than the position, and the position always has a stop. A stop
-the broker won't change (a bracket child) is cancelled and replaced: a gap of a fraction of a
-second, the only way there is.
+sell orders never add up to more than the position. When he arms, a bracket stop (which the
+broker may not let Jarvis change) is swapped for a plain stop at the same price: cancelled first,
+then placed, a gap of a fraction of a second he agreed to, at a calm moment rather than at PT1.
+Any other stop the broker won't change is cancelled and replaced the same way.
 
 Jarvis only ever REDUCES a position he opened: it never buys, adds or reverses, and a stop it
 manages only moves up. If Deval changes anything himself (sells, adds, moves the stop after
@@ -109,6 +110,7 @@ class Plan:
     phase: str | None = None     # "shrink": stop being cut to make room; "sell": the contract sent to market
     pending_at: float = 0.0
     sold_id: str | None = None   # the market order that sold it
+    swapped: bool = False        # his bracket stop was swapped for a plain one at arming
 
     @property
     def qty_now(self) -> int:
@@ -286,9 +288,20 @@ class RuleBook:
                 return self._send([self._act("cancel", id=a["id"], symbol=a["symbol"], guard=a.get("guard"),
                                              pt=a.get("pt"), then=a["fallback"],
                                              what="cancel the old stop to replace it")], now), []
+            if a.get("swap") and a["cmd"] == "place":  # his bracket stop is gone and its replacement was refused
+                if not a.get("retried"):
+                    again = {k: v for k, v in a.items() if k not in ("req", "sent_at")}
+                    return self._send([self._act(**{**again, "retried": True})], now), [
+                        self._ev("Order failed", f"Sir, your stop was refused: {err}. Trying again.", level="warn")]
+                self.backoff_until = now + self.cfg["retry_s"]
+                return [], [self._ev("No stop", f"Sir, you have no stop: {err}. Please put one in at "
+                                                f"{p2(a['price'])}.", level="warn")]
             self.backoff_until = now + self.cfg["retry_s"]
             if p and a.get("pt") and p.pending == a["pt"]:
                 return self._pt_failed(a, err, now)
+            if a.get("swap"):  # couldn't cancel his bracket stop: nothing changed
+                return [], [self._ev("Order failed", f"Sir, I couldn't swap your bracket stop: {err}. "
+                                                     f"It's still working as it was.", level="warn")]
             if a["cmd"] == "close" and p:
                 p.close_sent = False
                 self._save()
@@ -310,6 +323,8 @@ class RuleBook:
                 return self._send([self._act("place", symbol=p.symbol, kind="market", qty=1, pt=a["pt"],
                                              what=f"sell 1 for PT{a['pt']}")], now), []
             self._save()
+            if a.get("swap"):
+                return [], [self._ev("Stop ready", f"Stop {p2(a['price'])} is now a plain stop I can move.", speak=False)]
             if a.get("restore"):
                 return [], []
             if a.get("trail"):
@@ -364,6 +379,17 @@ class RuleBook:
         if len(mine) > len(stops):
             return self._takeover("you placed your own sell order")
         s = stops[0] if stops else None
+        if s and s.get("parent") and s.get("stop") and p.k == 0 and p.targets and not p.swapped:
+            # his stop is a bracket child, which the broker may not let me change later. Swap it for a plain
+            # stop at the same price now, while the price is far from it: cancel first, then place (IBKR refuses
+            # a second stop beside it), a gap of a fraction of a second he agreed to.
+            p.swapped, p.stop_id, p.stop_price = True, s["id"], s["stop"]
+            self._save()
+            return self._send([self._act("cancel", id=s["id"], symbol=p.symbol, swap=True,
+                                         what="cancel your bracket stop to replace it",
+                                         then={"cmd": "place", "symbol": p.symbol, "kind": "stop", "qty": q,
+                                               "price": s["stop"], "swap": True,
+                                               "what": f"place your stop at {p2(s['stop'])}"})], now), []
         # a profit target reached: take it
         n, bid = p.k + 1, sell_price(pos)
         if n <= p.targets and bid is not None and bid >= p.pt_price(n, c) - EPS:

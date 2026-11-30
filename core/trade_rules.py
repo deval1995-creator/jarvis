@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import math
 import os
 import time
@@ -41,6 +42,8 @@ from pathlib import Path
 
 from core.scheduler import ET, market_close
 from core.trades import spoken_contract
+
+log = logging.getLogger("core.trades")
 
 DEFAULTS = {
     "pt1": 0.10,            # first profit: +10%
@@ -111,6 +114,9 @@ class Plan:
     pending_at: float = 0.0
     sold_id: str | None = None   # the market order that sold it
     swapped: bool = False        # his bracket stop was swapped for a plain one at arming
+    trigger_bid: float | None = None  # the bid when a profit target fired (to measure slippage)
+    trigger_at: float = 0.0
+    sold_at: float = 0.0         # when the broker confirmed the sale
 
     @property
     def qty_now(self) -> int:
@@ -262,7 +268,7 @@ class RuleBook:
                 p.pending = p.phase = None
                 self.mismatch_since = None
                 self._save()
-                ev = self._pt_event(n, snap)
+                ev = self._pt_event(n, snap, now)
                 acts, more = self._orders(snap, pos, mine, now)
                 return acts, [ev] + more
             if self._grace(now):
@@ -336,7 +342,7 @@ class RuleBook:
             what = spoken_contract(p.symbol, a["qty"], p.name)
             return [], [self._ev("Stop moved", f"Stop {'set' if first else 'moved'} to {p2(a['price'])} on {what}.")]
         if a["cmd"] == "place" and a.get("kind") == "market" and a.get("pt"):
-            p.sold_id = res.get("id")
+            p.sold_id, p.sold_at = res.get("id"), now
             self._save()
             return [], []
         if a["cmd"] == "close":
@@ -393,6 +399,7 @@ class RuleBook:
         # a profit target reached: take it
         n, bid = p.k + 1, sell_price(pos)
         if n <= p.targets and bid is not None and bid >= p.pt_price(n, c) - EPS:
+            p.trigger_bid, p.trigger_at = float(bid), now
             return self._take_profit(n, s, q, now)
         if p.k == 0:  # before PT1 the stop is his: follow wherever he puts it
             if s and (p.stop_id, p.stop_price) != (s["id"], s.get("stop")):
@@ -562,12 +569,17 @@ class RuleBook:
             self.mismatch_since = now
         return now - self.mismatch_since < self.cfg["settle_s"]
 
-    def _pt_event(self, n: int, snap: dict) -> dict:
+    def _pt_event(self, n: int, snap: dict, now: float) -> dict:
         p, c = self.plan, self.cfg
         fills = snap.get("fills") or []
         fill = next((f for f in fills if p.sold_id and f.get("id") == p.sold_id), None) or (fills[-1] if fills else None)
         at = p2((fill or {}).get("avg") or p.pt_price(n, c))
         p.sold_id = None
+        if fill and fill.get("avg") is not None:  # how much the sale slipped, to judge market vs a limit
+            target, fired = p.pt_price(n, c), p.trigger_bid
+            log.info("PT%d slippage: target %.2f, bid at trigger %s, filled %.2f (%+.2f vs target, %s vs trigger), "
+                     "%.2f s from trigger to the sale confirmed", n, target, p2(fired), fill["avg"], fill["avg"] - target,
+                     f"{fill['avg'] - fired:+.2f}" if fired is not None else "-", (p.sold_at or now) - p.trigger_at)
         if n == 1:
             nxt = f" PT2 at {p2(p.pt_price(2, c))} next." if p.n0 == 3 else ""
             return self._ev("PT1 sold", f"PT1 sold, sir. 1 at {at}. Stop to break-even: {p2(p.stop_price)}.{nxt}")

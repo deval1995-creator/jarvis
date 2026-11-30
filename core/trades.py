@@ -152,6 +152,17 @@ def view(pos: dict, working: list[dict], fills: list[dict], seen_at: float) -> d
 
 # ---------- entries and exits ----------
 
+EXIT_WAIT_S = 5.0  # how long a close waits for its fills to show before it's announced without a price
+
+
+def fill_key(f: dict):
+    return f.get("id") or (f.get("symbol"), f.get("time"), f.get("avg"), fill_qty(f))
+
+
+def fill_qty(f: dict) -> float:
+    return float(f.get("filled") or f.get("qty") or 0)
+
+
 class Tracker:
     """Keeps the last reading and works out what changed."""
 
@@ -160,6 +171,8 @@ class Tracker:
         self.prev: dict[str, dict] | None = None  # symbol -> position, from the last good reading
         self.first_seen: dict[str, float] = {}
         self.updated = 0.0
+        self.prev_fills: set = set()      # fills already seen at the last good reading
+        self.pending_exits: dict[str, dict] = {}  # closed, but the fills that closed it haven't shown yet
 
     def update(self, snap: dict, now: float | None = None) -> list[dict]:
         now = now or time.time()
@@ -175,20 +188,30 @@ class Tracker:
         for s in current:
             self.first_seen.setdefault(s, now)
         events: list[dict] = []
+        for s, pe in list(self.pending_exits.items()):  # an earlier close, now with its fills (or out of time)
+            closing = self._closing_fills(pe["old"], fills, pe["seen"])
+            if closing or now >= pe["until"]:
+                events.append(self._exit(pe["old"], closing))
+                del self.pending_exits[s]
         if self.prev is not None:
             for s, p in current.items():
                 old = self.prev.get(s)
                 if old is None or old["side"] != p["side"]:
                     if old is not None:
-                        events.append(self._exit(old, fills))
+                        events.append(self._exit(old, self._closing_fills(old, fills, self.prev_fills)))
                     events.append(self._entry(p, working))
                 elif p["qty"] != old["qty"]:
                     events.append(self._resize(old, p))
             for s, old in self.prev.items():
                 if s not in current:
-                    events.append(self._exit(old, fills))
                     self.first_seen.pop(s, None)
+                    closing = self._closing_fills(old, fills, self.prev_fills)
+                    if closing:
+                        events.append(self._exit(old, closing))
+                    else:  # TradingView shows the position gone before the fill: wait a moment for it
+                        self.pending_exits[s] = {"old": old, "seen": set(self.prev_fills), "until": now + EXIT_WAIT_S}
         self.prev = current
+        self.prev_fills = {fill_key(f) for f in fills}
         views = [view(p, working, fills, self.first_seen.get(p["symbol"], now)) for p in current.values()]
         self.state = {"status": "ok", "broker": snap.get("broker"), "account": snap.get("account"),
                       "text": "In a trade" if views else "Flat", "positions": views,
@@ -219,19 +242,30 @@ class Tracker:
                 "symbol": p["symbol"], "down": p["qty"] < old["qty"]}
 
     @staticmethod
-    def _exit(old: dict, fills: list[dict]) -> dict:
+    def _closing_fills(old: dict, fills: list[dict], seen: set) -> list[dict]:
+        """The new fills on the exit side that add up to the closed quantity, or [] if they haven't all shown yet."""
         exit_side = "sell" if old["side"] == "long" else "buy"
-        mine = [f for f in fills if f["symbol"] == old["symbol"] and f["side"] == exit_side]
-        last = mine[-1] if mine else None
+        new = [f for f in fills if f["symbol"] == old["symbol"] and f["side"] == exit_side and fill_key(f) not in seen
+               and f.get("avg") is not None]
+        done = sum(fill_qty(f) for f in new)
+        return new if new and done >= float(old["qty"]) - 1e-9 else []
+
+    @staticmethod
+    def _exit(old: dict, closing: list[dict]) -> dict:
+        """closing: the fills that closed it. Empty when they never showed: then TradingView's last P&L, no price."""
+        last = closing[-1] if closing else None
         how = {"stop": "Stopped out", "stop_limit": "Stopped out", "limit": "Target hit"}.get((last or {}).get("type"), "Closed")
         what = spoken_contract(old["symbol"], old["qty"], old.get("name"))
         c = contract(old["symbol"], old.get("name"))
-        pl = None
-        if last and last.get("avg") is not None and old.get("avg") is not None:
-            pl = (last["avg"] - old["avg"]) * old["qty"] * c["mult"] * (1 if old["side"] == "long" else -1)
+        pl, avg = None, None
+        if closing:
+            q = sum(fill_qty(f) for f in closing)
+            avg = sum(f["avg"] * fill_qty(f) for f in closing) / q if q else last["avg"]
+        if avg is not None and old.get("avg") is not None:
+            pl = (avg - old["avg"]) * old["qty"] * c["mult"] * (1 if old["side"] == "long" else -1)
         elif old.get("pl") is not None:
             pl = old["pl"]
-        at = f" at {price(last['avg'])}" if last and last.get("avg") is not None else ""
+        at = f" at {price(avg)}" if avg is not None else ""
         text = f"{how}: {what}{at}" + (f", {money(pl)}" if pl is not None else "")
         say = f"{how}, sir: {what}{at}" + (f", {money(pl, spoken=True)}" if pl is not None else "") + "."
         return {"kind": "exit", "title": "Trade closed", "text": text + ".", "say": say,

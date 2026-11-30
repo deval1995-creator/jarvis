@@ -465,3 +465,29 @@ def test_pt_waits_for_the_bid_not_the_last_print():
     b.last = 4.50                                    # a print at the ask; the bid is still 4.00
     ev, now = run(book, b, now)
     assert b.qty == 2 and book.plan.k == 0
+
+
+def test_no_new_stop_while_a_stop_out_settles():
+    """30 Nov 10:15: the stop filled, TradingView still showed 2 held, and Jarvis sent a new stop (refused)."""
+    book, b, ev, now = armed(3)
+    b.move(4.40)
+    ev, now = run(book, b, now)
+    [s] = stops(b)
+    del b.orders[s["id"]]                            # the stop fills...
+    b.fills.append({"id": s["id"], "symbol": SYM, "side": "sell", "avg": 4.01, "type": "stop"})
+    acts, ev = book.step(b.snap(), now + 5)         # ...but the position still shows 2
+    assert acts == []
+    b.qty = 0
+    acts, ev = book.step(b.snap(), now + 6)
+    assert book.plan is None and not [a for a in acts if a["cmd"] == "place"]
+
+
+def test_a_stop_he_cancels_after_pt1_is_put_back_after_a_moment():
+    book, b, ev, now = armed(2)
+    b.move(4.40)
+    ev, now = run(book, b, now)
+    b.orders.clear()                                 # gone without a fill
+    acts, _ = book.step(b.snap(), now + 5)
+    assert acts == []                                # not straight away
+    acts, _ = book.step(b.snap(), now + 9)
+    assert [(a["cmd"], a["qty"], a["price"]) for a in acts] == [("place", 1, 4.03)]

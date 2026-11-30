@@ -156,6 +156,7 @@ class RuleBook:
         self.restored: dict | None = store.load() if store else None
         self.backoff_until = 0.0  # after a rejected order: don't hammer the broker
         self.guard: str | None = None  # after he takes over: keep his stops no bigger than what he holds
+        self.stop_missing_since: float | None = None
 
     # ---------- public state ----------
 
@@ -409,8 +410,19 @@ class RuleBook:
         # after a profit: the stop is mine, on exactly what he holds
         want, base = self._stop_target(p)
         if s is None:
+            # The stop has gone. Usually it just triggered and TradingView hasn't shown the position close
+            # yet (30 Nov 10:15: a new stop sent then was refused). Never re-place over a stop that filled,
+            # and give the position a moment to catch up before deciding the stop is really missing.
+            if p.stop_id and any(f.get("id") == p.stop_id for f in snap.get("fills") or []):
+                return [], []
+            if self.stop_missing_since is None:
+                self.stop_missing_since = now
+            if now - self.stop_missing_since < self.cfg["settle_s"]:
+                return [], []
+            self.stop_missing_since = None
             return self._send([self._act("place", symbol=p.symbol, kind="stop", qty=q, price=want,
                                          what=f"place a stop at {p2(want)}")], now), []
+        self.stop_missing_since = None
         cur = s.get("stop") or 0.0
         if p.stop_id == s["id"] and p.stop_price is not None and abs(cur - p.stop_price) > c["tick"] / 2:
             return self._takeover("you moved the stop")

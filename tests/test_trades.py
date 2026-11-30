@@ -188,3 +188,22 @@ def test_rules_sale_is_not_also_announced_as_a_trim():
     said.clear()
     asyncio.run(w.handle(paper(snap([pos(qty=1)], [STOP], [{**fill(9, "sell", 1, "market", 4.54), "id": "pt1"}]))))
     assert not any(t.startswith("Trimmed") for t in said) and any("PT1 sold" in t for t in said)
+
+
+def test_exit_waits_for_the_stop_fill_instead_of_using_the_pt_sale():
+    """30 Nov 10:15: the position vanished before the stop's fill showed, so the exit was priced off PT1's sale."""
+    t = tr.Tracker()
+    pt = {**fill(1, "sell", 1, "market", 3.22), "id": "pt"}
+    t.update(snap([pos(qty=2, avg=2.95)], [STOP], [pt]), 100)
+    assert t.update(snap([], [], [pt]), 101) == []          # gone, but no stop fill yet: wait
+    stop = {**fill(2, "sell", 2, "stop", 2.91), "id": "st"}
+    [ev] = t.update(snap([], [], [pt, stop]), 101.5)
+    assert ev["text"].startswith("Stopped out: 2 ") and "at 2.91" in ev["text"] and "−$8" in ev["text"]
+
+
+def test_exit_without_fills_is_announced_after_a_moment():
+    t = tr.Tracker()
+    t.update(snap([pos(qty=2, avg=2.95, pl=6.0)], [STOP]), 100)
+    assert t.update(snap(), 101) == []
+    [ev] = t.update(snap(), 106)
+    assert ev["text"].startswith("Closed: 2 ") and " at " not in ev["text"] and "$6" in ev["text"]

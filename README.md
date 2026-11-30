@@ -146,6 +146,51 @@ Safety rules:
 Every threshold lives in `core/trade_rules.py` (`DEFAULTS`) and can be overridden in the same
 JSON file.
 
+### The HUD trade ticket (split-bracket entry)
+
+Besides trades you enter yourself, Jarvis can place an entry for you from the HUD.
+
+What you do:
+
+1. Click **CALL** or **PUT**, pick **2** or **3** contracts, and set the stop % (default 15, from
+   `entry_stop_pct`). Jarvis keeps today's at-the-money QQQ call and put priced, so the card appears at once.
+2. Read the confirm card: the contract, the ask, the stop, PT1, PT2 and the risk.
+3. Click **Confirm** (or Cancel).
+
+What Jarvis does:
+
+- It sends **one bracket order per contract**, all together. The roles are `pt1`, `pt2` and `runner`
+  (with 2 contracts: `pt1` and `runner`). Each contract has its own stop. `pt1` and `pt2` also carry
+  a take-profit.
+- **PT1 and PT2 rest at IBKR** as limit orders, so there is no profit-sale slippage, and they work
+  even if Jarvis is down.
+- When the buys fill, it **corrects every stop and target to the real average fill**. If fewer
+  contracts filled than you asked for, it re-plans for what filled.
+- **Before PT1**, if you drag one stop, Jarvis moves the other stops to the same price.
+- After PT1 it moves the stops to break-even (entry + 0.03). After PT2 it locks the runner at +10%.
+  The runner then trails, and anything left is closed at 15:30 ET. Jarvis does all of this.
+- The rules are armed automatically for these trades. Trades you enter yourself keep today's flow
+  above ("Shall I arm the rules?", software profit targets).
+
+The rule change and its fences. Until now Jarvis only sold. Now it can buy, but only when all of
+these hold. Python checks them, and Node checks them again before sending:
+
+- You clicked **Confirm** on the HUD within the last 10 s. The token is single-use.
+- QQQ options, today's expiry, 2 or 3 contracts, long only.
+- Between 09:30 and the exit time.
+- No other QQQ option position and no working entry order.
+- The broker is on the allow-list.
+
+No Claude or MCP tool can place an entry. There is only the HUD button and its API endpoint.
+
+Known gaps:
+
+- If TradingView's answer to an entry is lost **and** a market buy stays working for about 60 s,
+  those contracts are not matched to the trade. The normal arm offer applies instead.
+- If an entry's answer is lost and its take-profit or stop fills while Jarvis isn't watching, the
+  trade is retired, not adopted. The brackets keep working at IBKR.
+- Once you take over a split trade, Jarvis no longer does the 15:30 exit.
+
 ## What each part does
 
 ### `core/` — Jarvis Core (`uv run python -m core`, port 8765)
@@ -177,6 +222,8 @@ JSON file.
 | `tradingview.py` | The single way Jarvis drives the TradingView chart, through `tv/bridge.mjs`, under a lock. It only removes drawings it made. |
 | `trades.py` | Trade watcher: runs `tv/trades.mjs` and turns its readings into the Position panel and entry/exit announcements. It routes snapshots and order results to the trade rules. |
 | `trade_rules.py` | The exit rules described above. The plan is saved in the settings table, so a restart picks up where it left off. |
+| `trade_entry.py` | The HUD trade ticket: prices today's ATM call and put, issues a single-use 10 s confirm token, checks the entry fences and sends the entry through `tv/trades.mjs`. The only place Jarvis buys. |
+| `split_rules.py` | Manages a split-bracket trade after entry: corrects stops and targets to the real fill, syncs stops before PT1, then break-even, lock, trail and the 15:30 exit. |
 | `static/` | The HUD: `index.html` (chat, cards, windows, Position panel), `orb.js` (animated reactor), `chart.js`, `graph.js` (force-layout networks), `diagram.js` (boxes in lanes with arrows), `voice.js` (WebRTC client for the voice service). |
 
 ### `voice/` — voice service (`uv run python -m voice`, port 8766)
@@ -202,7 +249,7 @@ These connect to TradingView Desktop's debug port (`127.0.0.1:9222`) using the C
 | File | What it does |
 |---|---|
 | `bridge.mjs` | Draws and removes Jarvis's zones and levels on the one chart showing QQQ, in one layout. It never changes a chart's symbol. |
-| `trades.mjs` | Listens to TradingView's broker feeds and streams snapshots (positions, orders, fills, P&L, live quotes) to `core/trades.py` as JSON lines. It also executes the rules' sell-side commands, checking the broker allow-list, position and quantity again first. |
+| `trades.mjs` | Listens to TradingView's broker feeds and streams snapshots (positions, orders, fills, P&L, live quotes) to `core/trades.py` as JSON lines. It also executes the rules' sell-side commands, checking the broker allow-list, position and quantity again first. Its `enter` command places the split-bracket entry (`watch` streams quotes for the ticket's contracts, `cancel` pulls working orders), with the entry fences checked again. |
 
 ### `jarvis_home/`
 

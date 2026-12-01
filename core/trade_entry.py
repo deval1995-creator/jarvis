@@ -135,6 +135,16 @@ class TicketDesk:
         atm = [atm_symbol(s, last, day) for s in SIDES] if isinstance(last, (int, float)) and last > 0 else []
         return atm + ([test] if test else [])
 
+    def quotes(self, snap: dict, now: float) -> list[dict]:
+        """What the ticket shows quoted: today's ATM call and put (and the paper test symbol), bid and ask."""
+        out = []
+        test = self._test_symbol(snap)
+        for sym in self.watch_symbols(snap, now) or []:
+            q = (snap.get("quotes") or {}).get(sym) or {}
+            side = "test" if sym == test else contract(sym).get("right", "")
+            out.append({"side": side, "name": self._name(sym), "bid": q.get("bid"), "ask": q.get("ask")})
+        return out
+
     def _prices(self, ask: float, qty: int, stop_pct: float) -> tuple[float, float, float | None]:
         """(stop, PT1, PT2 or None) from an ask: the stop % below it, the config's PT1/PT2 % above it."""
         tick = self.cfg["tick"]

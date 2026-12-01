@@ -157,6 +157,12 @@ What you do:
 2. Read the confirm card: the contract, the ask, the stop, PT1, PT2 and the risk.
 3. Click **Confirm** (or Cancel).
 
+The same ticket also runs in a small window of its own (`/ticket`), so you can enter while watching
+the chart. The **Jarvis Ticket** shortcut (`scripts/open_ticket.py`) opens it as a Chrome app window,
+pinned on top in the bottom-right corner of the screen TradingView is on. It shows the at-the-money
+call and put bid/ask, the ticket, and once you're in, the position, P/L, stop and the next rule step.
+Both use `core/static/ticket.js` and the same endpoints and checks.
+
 What Jarvis does:
 
 - It sends **one bracket order per contract**, all together. The roles are `pt1`, `pt2` and `runner`
@@ -229,7 +235,7 @@ Known gaps:
 | `trade_rules.py` | The exit rules described above. The plan is saved in the settings table, so a restart picks up where it left off. |
 | `trade_entry.py` | The HUD trade ticket: prices today's ATM call and put, issues a single-use 10 s confirm token, checks the entry fences and sends the entry through `tv/trades.mjs`. The only place Jarvis buys. |
 | `split_rules.py` | Manages a split-bracket trade after entry: corrects stops and targets to the real fill, syncs stops before PT1, then break-even, lock, trail and the 15:30 exit. |
-| `static/` | The HUD: `index.html` (chat, cards, windows, Position panel), `orb.js` (animated reactor), `chart.js`, `graph.js` (force-layout networks), `diagram.js` (boxes in lanes with arrows), `voice.js` (WebRTC client for the voice service). |
+| `static/` | The HUD: `index.html` (chat, cards, windows, Position panel), `ticket.html` + `ticket.js` (the entry ticket, shared with the small always-on-top window), `orb.js` (animated reactor), `chart.js`, `graph.js` (force-layout networks), `diagram.js` (boxes in lanes with arrows), `voice.js` (WebRTC client for the voice service). |
 
 ### `voice/` — voice service (`uv run python -m voice`, port 8766)
 
@@ -272,6 +278,7 @@ the repo there, so development sessions in this folder don't load the persona.
 | `sdk_smoke.py` | Checks the Agent SDK answers on the Pro plan, and how fast. |
 | `voice_e2e.py` | End-to-end voice test with generated speech; no microphone needed. |
 | `open_tradingview.py` | Opens TradingView with the debug port Jarvis needs (reopens it if it's open without). The "TradingView (Jarvis)" desktop and Start-menu shortcuts run it. |
+| `open_ticket.py` | Opens the small entry-ticket window, always on top, bottom right of TradingView's screen. The "Jarvis Ticket" desktop and Start-menu shortcuts run it. |
 
 ### `tests/`
 

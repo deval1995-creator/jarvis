@@ -58,7 +58,7 @@ def test_stop_pct_defaults_to_the_config():
     t = TicketDesk({**CFG, "entry_stop_pct": 0.12}).preview("call", 3, None, snap(), NOW)
     assert t["stop"] == up(2.64 * 0.88, 0.01) == 2.33
     w, _ = watcher({**CFG, "entry_stop_pct": 0.12})
-    assert w.status()["ticket"] == {"stop_pct_default": 12.0}
+    assert w.status()["ticket"]["stop_pct_default"] == 12.0
     asyncio.run(w.handle(snap()))
     assert asyncio.run(w.ticket("call", 2, None, now=NOW))["stop"] == 2.33
 
@@ -286,7 +286,50 @@ def test_api_ticket_routes_need_the_token(tmp_path):
         assert r.status_code == 200 and "error" in r.json()  # no account reading yet
         r = c.post("/api/trade_ticket", json={"side": "call", "qty": 2}, headers=h)  # stop % optional
         assert r.status_code == 200 and "error" in r.json()
-        assert c.get("/api/position", headers=h).json()["ticket"] == {"stop_pct_default": 15.0}
+        assert c.get("/api/position", headers=h).json()["ticket"] == {"stop_pct_default": 15.0, "quotes": []}
         r = c.post("/api/trade_ticket/confirm", json={"token": "x"}, headers=h)
         assert r.status_code == 200 and r.json() == {"ok": False, "error": "ticket expired"}
+    conn.close()
+
+
+# ---------- the quotes the mini ticket window shows ----------
+
+def test_quotes_are_the_atm_pair():
+    assert TicketDesk(CFG).quotes(snap(), NOW) == [
+        {"side": "call", "name": "QQQ 656 Call (today)", "bid": 2.60, "ask": 2.64},
+        {"side": "put", "name": "QQQ 656 Put (today)", "bid": 2.50, "ask": 2.55}]
+    assert TicketDesk(CFG).quotes(snap(quotes={}), NOW) == []          # no QQQ price yet
+    assert TicketDesk(CFG).quotes({"status": "error"}, NOW) == []
+    half = {"NASDAQ:QQQ": {"last": 656.4}, CALL: {"bid": None, "ask": 2.64}}
+    assert TicketDesk(CFG).quotes(snap(quotes=half), NOW)[1] == {"side": "put", "name": "QQQ 656 Put (today)",
+                                                                  "bid": None, "ask": None}
+
+
+def test_quotes_show_the_paper_test_symbol_only_on_paper():
+    cfg = {**CFG, "entry_test_symbol": "COINBASE:SOLUSD"}
+    q = {"NASDAQ:QQQ": {"last": 656.4}, "COINBASE:SOLUSD": {"bid": 199.0, "ask": 200.0}}
+    assert TicketDesk(cfg).quotes(snap(broker_id="paper", quotes=q), NOW)[-1] ==         {"side": "test", "name": "COINBASE:SOLUSD", "bid": 199.0, "ask": 200.0}
+    assert all(x["side"] != "test" for x in TicketDesk(cfg).quotes(snap(quotes=q), NOW))
+
+
+def test_a_quote_change_is_broadcast():
+    w, _ = watcher()
+    seen = []
+
+    async def broadcast(ev):
+        seen.append(ev)
+
+    w.broadcast = broadcast
+    asyncio.run(w.handle(snap()))
+    asyncio.run(w.handle(snap(ask=2.70)))
+    assert seen[-1]["type"] == "position" and seen[-1]["ticket"]["quotes"][0]["ask"] == 2.70
+
+
+def test_ticket_page_is_served_with_the_token(tmp_path):
+    conn = db.connect(tmp_path / "jarvis.db")
+    app = create_app(conn=conn, backend_factory=FakeBackend, token="tk", connectors=False)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as c:
+        r = c.get("/ticket")
+        assert r.status_code == 200 and '"tk"' in r.text and "__JARVIS_TOKEN__" not in r.text
+        assert c.get("/static/ticket.js").status_code == 200
     conn.close()

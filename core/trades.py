@@ -305,8 +305,13 @@ class TradeWatcher:
             s = {"status": "stale", "text": STATUS_TEXT["stale"], "positions": []}
         s["updated"] = self.tracker.updated or None
         s["rules"] = self._engine().public()
-        s["ticket"] = {"stop_pct_default": self.desk.stop_pct_default()}  # pre-fills the HUD ticket's stop %
+        # pre-fills the ticket's stop %; the quotes are what the ticket shows (the ATM call and put, bid/ask)
+        s["ticket"] = {"stop_pct_default": self.desk.stop_pct_default(), "quotes": self._quotes()}
         return s
+
+    def _quotes(self) -> list[dict]:
+        at = self.snap.get("at")
+        return self.desk.quotes(self.snap, at / 1000 if isinstance(at, (int, float)) else time.time())
 
     async def handle(self, snap: dict) -> None:
         if snap.get("type") == "result" and str(snap.get("req", "")).startswith(("enter-", "watch-")):
@@ -490,7 +495,7 @@ class TradeWatcher:
                 log.exception("trade announcement failed")
 
     def _public(self) -> dict:
-        return {**self.tracker.state, "rules": self._engine().public()}
+        return {**self.tracker.state, "rules": self._engine().public(), "quotes": self._quotes()}
 
     async def run(self) -> None:
         backoff = 5

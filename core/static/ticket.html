@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jarvis Ticket</title>
+<style>
+  :root { --bg: #020a18; --line: rgba(80, 190, 255, .28); --line-hi: rgba(110, 210, 255, .7); --c: #5cc8ff;
+          --c-hi: #bfe9ff; --text: #cfe9ff; --dim: #7fa3b8; --warn: #ffb547; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 12px/1.4 var(--mono); overflow: hidden; }
+  body { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); }
+  .top { display: flex; justify-content: space-between; align-items: center; font-size: 10px; letter-spacing: .2em; color: var(--c); }
+  .live { color: var(--dim); letter-spacing: .1em; } .live.on { color: #3ddc97; } .live.on::before { content: "● "; }
+  button { font: inherit; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--c);
+           background: transparent; border: 1px solid var(--line-hi); padding: 4px 9px; cursor: pointer; }
+  button:hover { background: rgba(92, 200, 255, .1); } button:disabled { opacity: .35; cursor: default; }
+  button.primary { background: rgba(92, 200, 255, .18); color: var(--c-hi); }
+  .pos { display: none; border: 1px solid var(--line); padding: 6px 8px; }
+  .pos.on { display: block; } .pos.up { border-color: rgba(61, 220, 151, .75); } .pos.down { border-color: rgba(255, 107, 107, .75); }
+  .pos .l1 { display: flex; justify-content: space-between; gap: 8px; }
+  .pos .name { color: #e6f6ff; font-weight: 600; } .pos .pl { font-size: 15px; font-weight: 700; }
+  .pos .l2 { color: var(--dim); font-size: 11px; margin-top: 2px; }
+  .upc { color: #3ddc97; } .downc { color: #ff6b6b; }
+  .ticket .t-row { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+  .ticket .t-row > span { color: var(--dim); letter-spacing: .1em; font-size: 10px; text-transform: uppercase; }
+  .ticket button.sel { background: var(--c); color: var(--bg); }
+  .ticket .t-row > span:first-child { display: none; }  /* "Entry": the window's title says it */
+  .ticket button { padding: 4px 8px; }
+  .ticket input { width: 48px; font: inherit; font-size: 11px; padding: 2px 4px; background: transparent; color: #e6f6ff; border: 1px solid var(--line-hi); }
+  .ticket .t-quotes { margin-bottom: 5px; }
+  .ticket .t-quote { display: flex; justify-content: space-between; gap: 8px; }
+  .ticket .t-quote .p { color: #e6f6ff; }
+  .ticket .t-quote.call .n { color: #3ddc97; } .ticket .t-quote.put .n { color: #ff6b6b; } .ticket .t-quote.test .n { color: var(--warn); }
+  .ticket .t-card { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--line-hi); }
+  .ticket .t-title { font-weight: 600; color: #e6f6ff; margin-bottom: 3px; }
+  .ticket .t-err { margin-top: 4px; color: var(--warn); }
+  .ticket .t-msg { color: var(--dim); }
+  .pos-grid { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; margin: 2px 0 6px; }
+  .pos-grid .k { color: var(--dim); font-size: 10px; letter-spacing: .1em; text-transform: uppercase; align-self: center; }
+  .pos-grid .v { color: #e6f6ff; } .pos-grid .d { display: none; }
+  .said { margin-top: auto; color: var(--dim); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .said.warn { color: var(--warn); }
+</style>
+</head>
+<body>
+<div class="top"><span>JARVIS · TICKET</span><span class="live" id="live">…</span></div>
+<div class="pos" id="pos"></div>
+<div class="ticket" id="ticket" hidden></div>
+<div class="said" id="said"></div>
+<script src="/static/ticket.js"></script>
+<script>
+const TOKEN = "__JARVIS_TOKEN__";
+const headers = { "X-Jarvis-Token": TOKEN, "Content-Type": "application/json" };
+const $ = (id) => document.getElementById(id);
+const api = (path, opts = {}) => fetch(path, { headers, ...opts }).then(async (r) => {
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+});
+const px = (x) => x == null ? "–" : x.toFixed(2);
+const usd = (x) => x == null ? "–" : (x > 0 ? "+" : x < 0 ? "−" : "") + "$" + Math.abs(x).toFixed(2);
+const renderTicket = JarvisTicket(api, $("ticket"));
+
+function rulesLine(r) {
+  if (!r.state || r.state === "off") return "";
+  if (r.state === "offered") return r.allowed ? "Rules not armed (arm them in the HUD)" : "";
+  if (r.state === "entering") return "Entering…";
+  const next = (r.steps || []).find((x) => !x.done);
+  const stop = r.stop != null ? "Stop " + r.stop.toFixed(2) : "";
+  return [r.trailing ? "trailing" : stop, next ? next.label + " next" : ""].filter(Boolean).join(" · ");
+}
+
+function render(st) {
+  const ok = st.status === "ok", ps = ok ? (st.positions || []) : [];
+  $("live").textContent = ok ? "LIVE" : "NO DATA"; $("live").className = "live" + (ok ? " on" : "");
+  renderTicket(st, ok && !ps.length);
+  const box = $("pos");
+  box.replaceChildren();
+  box.className = "pos";
+  if (!ok) { box.className = "pos on"; box.textContent = st.text || "Can't see your account"; return; }
+  const p = ps[0];
+  if (!p) return;
+  const up = (p.pl ?? 0) >= 0;
+  box.className = "pos on " + (up ? "up" : "down");
+  const l1 = document.createElement("div"); l1.className = "l1";
+  const name = document.createElement("span"); name.className = "name"; name.textContent = `${p.qty} × ${p.name} @ ${px(p.avg)}`;
+  const pl = document.createElement("span"); pl.className = "pl " + (up ? "upc" : "downc"); pl.textContent = usd(p.pl);
+  l1.append(name, pl);
+  const l2 = document.createElement("div"); l2.className = "l2";
+  l2.textContent = rulesLine(st.rules || {}) || (p.stop != null ? "Stop " + px(p.stop) : "No stop working");
+  box.append(l1, l2);
+}
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token: TOKEN }));
+  ws.onclose = () => { $("live").textContent = "CORE OFFLINE"; $("live").className = "live"; setTimeout(connect, 1500); };
+  ws.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.type === "ready") api("/api/position").then(render).catch(() => {});
+    else if (ev.type === "position") render(ev);
+    else if (ev.type === "announce") { $("said").textContent = `${ev.title}: ${ev.text}`; $("said").title = $("said").textContent;
+                                       $("said").className = "said" + (ev.level === "warn" ? " warn" : ""); }
+  };
+}
+connect();
+</script>
+</body>
+</html>

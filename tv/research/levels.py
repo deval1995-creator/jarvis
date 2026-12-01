@@ -109,13 +109,15 @@ def signals(bars, ind, zones, p):
                     ema = x["ema"]
                     touch = (b.l <= ema + 0.1 * x["atr"] and b.c > ema) if d == 1 else (b.h >= ema - 0.1 * x["atr"] and b.c < ema)
                     ok = i > broke + 1 and touch and d * (b.l - edge if d == 1 else b.h - edge) > 0
+                if ok and p.get("orb"):   # only beyond the 9:30-9:45 opening range, in the trade's direction
+                    ok = x["or_done"] and (b.c > x["or_h"] if d == 1 else b.c < x["or_l"])
                 if ok:
                     state[key] = -1
                     out.append((i, d, nxt))
     return out
 
 
-def run(bars, ind, zones, p, days):
+def run(bars, ind, zones, p, days, step=5):
     trades, busy, per_day = [], -1, {}
     for i, d, tgt in signals(bars, ind, zones, p):
         if bars[i].day not in days or i <= busy or per_day.get(bars[i].day, 0) >= 2:
@@ -125,7 +127,7 @@ def run(bars, ind, zones, p, days):
             continue
         trades.append(t)
         per_day[bars[i].day] = per_day.get(bars[i].day, 0) + 1
-        busy = i + 6
+        busy = i + max(1, 30 // step)
     return trades
 
 
@@ -137,6 +139,9 @@ def stats(tr, ndays):
     gl = -sum(t["pnl"] for t in tr if t["pnl"] < 0)
     return dict(n=n, per_day=round(n / ndays, 2), wr=round(100 * w / n, 1), pf=round(gw / gl, 2) if gl else 99,
                 tgt=round(sum(t["tgt"] for t in tr) / n, 1))
+
+
+MIN_N = 15
 
 
 def main():
@@ -151,18 +156,19 @@ def main():
     cut = int(ndays * split)
     ins, oos = set(range(cut)), set(range(cut, ndays))
     print(f"{ndays} days, zones for {len(zones)}; in-sample {cut}, out {ndays - cut}")
-    grid = [dict(mode=m, within=w, tol=t, min_t=mn, max_t=mx)
-            for m, w, t, mn, mx in product(("retest", "pullback"), (6, 12), (0.1, 0.25), (8, 10), (25, 60))]
+    wins = (6, 12) if step >= 5 else (15, 30)
+    grid = [dict(mode=m, within=w, tol=t, min_t=mn, max_t=mx, orb=o)
+            for m, w, t, mn, mx, o in product(("retest", "pullback"), wins, (0.1, 0.25), (8, 10), (25, 60), (False, True))]
     rows = []
     for p in grid:
         if p["mode"] == "pullback" and p["tol"] != 0.1:
             continue
-        a, b = stats(run(bars, ind, zones, p, ins), len(ins)), stats(run(bars, ind, zones, p, oos), len(oos))
+        a, b = stats(run(bars, ind, zones, p, ins, step), len(ins)), stats(run(bars, ind, zones, p, oos, step), len(oos))
         rows.append((p, a, b))
-    rows.sort(key=lambda r: r[1].get("wr", 0) if r[1].get("n", 0) >= 15 else 0, reverse=True)
+    rows.sort(key=lambda r: r[1].get("wr", 0) if r[1].get("n", 0) >= MIN_N else 0, reverse=True)
     print(f"{'params':48} | {'IS n':>4} {'/day':>5} {'WR':>5} {'PF':>5} {'tgt%':>5} | {'OOS n':>5} {'/day':>5} {'WR':>5} {'PF':>5} {'tgt%':>5}")
     for p, a, b in rows:
-        ps = f"{p['mode']} within={p['within']} tol={p['tol']} tgt {p['min_t']}-{p['max_t']}%"
+        ps = f"{p['mode']}{' ORB' if p['orb'] else ''} within={p['within']} tol={p['tol']} tgt {p['min_t']}-{p['max_t']}%"
         print(f"{ps:48} | {a.get('n',0):4} {a.get('per_day',0):5} {a.get('wr',0):5} {a.get('pf',0):5} {a.get('tgt',0):5} | "
               f"{b.get('n',0):5} {b.get('per_day',0):5} {b.get('wr',0):5} {b.get('pf',0):5} {b.get('tgt',0):5}")
 

@@ -473,8 +473,7 @@ class TradeWatcher:
             out = fn(arg)
         except Exception:
             log.exception("trade rules failed on %s", str(arg)[:500])
-            if self.rules_failing:
-                self.rules_failing.add(name)
+            if name in self.rules_failing:  # this function's failure was already said; another's still is
                 return [], []
             self.rules_failing.add(name)
             text = "Sir, my trade rules hit an error on a reading. I'm carrying on; keep an eye on the position."

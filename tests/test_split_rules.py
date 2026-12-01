@@ -952,3 +952,43 @@ def test_an_unsure_answer_for_an_entry_already_lost_keeps_it():
     sr, b, res = given_up(2)
     acts, ev = sr.result({"type": "result", "req": "enter-1", "ok": False, "unsure": True, "error": "timeout"}, T0 + 20)
     assert len(sr.lost) == 1 and ev == []
+
+
+def test_an_unsure_entry_whose_targets_show_no_price_is_still_adopted():
+    """No ids came back and the TPs show without a price: Jarvis must not crash, it adopts the entry."""
+    b = Broker()
+    sr = SplitRules(dict(CFG))
+    e = entry(2)
+    sr.expect(e)
+    b.apply(enter_cmd(e))
+    sr.result({"type": "result", "req": "enter-1", "ok": False, "unsure": True, "error": "x"}, T0 + 1)
+    b.fill_entries(at=T0 + 1)
+    for t in tps(b):
+        t["limit"] = None
+    acts, ev = sr.step(b.snap(), T0 + 2)
+    assert sr.plan is not None and sr.lost == []
+    assert sorted(leg["role"] for leg in sr.plan.legs) == ["pt1", "runner"]
+
+
+def test_a_second_different_rules_error_is_announced_too():
+    w, sent = watcher()
+    said = []
+
+    async def announce(title, text, level="info", speak=None):
+        said.append(text)
+
+    w.announce = announce
+    flat = {"status": "ok", "broker_id": "paper", "positions": [], "working": [], "fills": []}
+
+    def boom(*a, **k):
+        raise TypeError("boom")
+
+    def bang(*a, **k):
+        raise KeyError("bang")
+
+    w.rules.step = boom
+    asyncio.run(w.handle(flat))
+    asyncio.run(w.handle(flat))                         # the same failure again: not said twice
+    w.split.result = bang
+    asyncio.run(w.handle({"type": "result", "req": "split-1", "ok": True}))   # a different one: said
+    assert len([t for t in said if "error" in t]) == 2

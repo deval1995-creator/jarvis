@@ -238,12 +238,15 @@ class SplitRules:
         return None, False
 
     def _sent_leg(self, rec: dict, i: str, tp: dict | None) -> dict:
-        """The leg as sent (its role and ask-based prices); without ids, told apart by its TP's price."""
+        """The leg as sent (its role and ask-based prices); without ids, told apart by its TP's price. A TP whose
+        price can't be seen still marks a profit leg: the first one sent (the correction then fixes its price)."""
         if rec.get("ids") and i in rec["ids"]:
             return rec["legs"][rec["ids"].index(i)]
         with_tp = [x for x in rec["legs"] if x["tp"] is not None]
         if tp is None or not with_tp:
             return rec["legs"][-1]
+        if tp.get("limit") is None:
+            return with_tp[0]
         return min(with_tp, key=lambda x: abs(x["tp"] - tp["limit"]))
 
     def _adopt(self, rec: dict, snap: dict, pos: dict, filled: list[str], now: float,
@@ -257,7 +260,7 @@ class SplitRules:
         for i in filled:
             s, t = self._child(snap, i, "stop"), self._child(snap, i, "limit")
             if t and t.get("limit") is None:  # a target whose price can't be seen: taken as sent
-                t = {**t, "limit": self._sent_leg(rec, i, None)["tp"]}
+                t = {**t, "limit": self._sent_leg(rec, i, t)["tp"]}
             sent = self._sent_leg(rec, i, t)
             moved = bool(t and sent["tp"] is not None and t["limit"] is not None and abs(t["limit"] - sent["tp"]) > tick / 2)
             seen = s.get("stop") if s else None  # a stop whose price can't be seen yet: taken as sent

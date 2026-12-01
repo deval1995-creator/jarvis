@@ -1,0 +1,155 @@
+# IBKR API entry: the ticket trades through IBKR directly, exits rest at IBKR
+
+**Date:** 1 Dec 2026 · **Status:** awaiting Deval's approval · **Supersedes:** `2026-11-30-split-bracket-entry-design.md`
+(the TradingView split-bracket entry, which IBKR rejects)
+
+## Why
+
+The split-bracket entry (three 1-contract bracket buys through TradingView) failed live on 1 Dec 09:51: the first
+buy filled, its bracket's sells went live, and IBKR rejected the other two buys ("Cannot have open orders on both
+sides of the same US Option contract"). TradingView then reported all three as failed, so Jarvis said "Entry
+refused" while Deval held a contract. TradingView can't express the order structure IBKR needs, so the ticket's
+orders move to IBKR's own API.
+
+What Deval wants is unchanged: one Confirm click buys 2 or 3 contracts at one price; PT1 and PT2 rest at IBKR (no
+slippage, and they work even if Jarvis is down); break-even, the trail and the 15:30 exit behave as today; and he
+keeps watching and adjusting everything in TradingView.
+
+## Proven on the IBKR paper account (1 Dec 2026, TWS API, ib_async 2.1.0)
+
+- A parent BUY with exits attached does **not** work: IBKR forces every attached exit to the parent's full quantity.
+- What works: a **plain market BUY** (filled in 0.10–0.17 s), then right after the fill, **1-contract sell orders in
+  linked one-cancels-all (OCA) groups**, accepted 0.3–0.5 s after the fill, no "uncovered" or "both sides" reject:
+  `A {PT1 limit, stop}`, `B {PT2 limit, stop}` (3 contracts only), `C {runner stop}`.
+- A PT fill cancels only its own stop; the other groups are untouched. Stops can be raised (modify) freely.
+- The runner can become an IBKR **trailing stop** (TRAIL, 10%): IBKR trails and triggers it by itself (at 1% it sold
+  0.98 after a 0.99 high). But IBKR won't change a STP into a TRAIL, and a TRAIL added to the stop's OCA group dies
+  when the old stop is cancelled; so the switch is **cancel the stop, then place the trail** (0.05 s apart in the test).
+- Time exit (cancel the stop, sell at market) took 0.31 s.
+- IBKR's price protection **cancels** a limit moved far through the market (it doesn't fill it).
+- Changing an order that just filled returns "Order is already filled" / "Cannot modify a filled order".
+- Stops need live data at IBKR to trigger (the paper account without data never triggered).
+- The API does not report a TRAIL order's current stop price.
+- "Adjustable stops" (IBKR switching a stop to a trail by itself at a price) don't work on standalone orders.
+
+## Decisions made with Deval
+
+- **IBKR API, second username.** Jarvis connects to **IB Gateway** logged in with a **second IBKR username** on his
+  account, so his main username stays connected in TradingView and he sees and can move every order there.
+  (TWS on his main username would disconnect TradingView.) Development and testing use the **paper account** (TWS
+  paper, port 7497).
+- **IBKR does the trailing:** Jarvis switches the runner to an IBKR 10% trailing stop once (when the bid reaches
+  +20%); IBKR trails it from there.
+- Everything else is as already decided for the ticket: HUD button only (no voice entry, no Claude tool), market
+  entry, stop 15% below the price by default (changeable on the ticket), 2 or 3 contracts, today's ATM QQQ option.
+
+## Approaches considered
+
+1. **Jarvis switches the runner to an IBKR trail once (chosen).** Everything rests at IBKR except two moments
+   Jarvis handles: raising stops after PT1/PT2, and the switch to the trail. Cost: ~0.05–0.3 s without a runner stop
+   during the switch.
+2. **Jarvis trails in software (as the RuleBook does today).** Stop moves on every new high; depends on Jarvis
+   being up the whole time. Rejected: Deval wants IBKR to trail.
+3. **IBKR adjustable stop (fully automatic).** Rejected: not usable on standalone orders (tested).
+
+## Goals, non-goals, anti-goals
+
+- **Goals:** one Confirm buys 2 or 3 at one price; PT1/PT2 and all stops rest at IBKR within ~0.5 s of the fill;
+  break-even, lock, trail and the 15:30 exit as today; Jarvis's announcements and the Ticket window show it all;
+  the orders show in TradingView as normal IBKR orders.
+- **Non-goals:** trades he enters himself (they stay on the RuleBook through TradingView, unchanged); any symbol other
+  than today's QQQ options; voice or LLM entry; limit entries; automatic IB Gateway login.
+- **Anti-goals:** buying without that one Confirm; ever re-sending a buy after an unclear result; sell orders that
+  can exceed the position; contracts left without a stop without Jarvis saying so loudly; trading the live account
+  when the config says paper (or the reverse).
+
+## How it works
+
+### Connection (`core/ibkr.py`, new)
+
+- `ib_async` in the Core's own asyncio loop (no Node process). Settings in `%LOCALAPPDATA%\Jarvis\trade_rules.json`:
+  `"ibkr": {"enabled": false, "host": "127.0.0.1", "port": 4001, "client_id": 7, "account": "<id>", "live": false}`.
+  Repo default: disabled.
+- On connect Jarvis checks the account it sees is `account`, and that it is a paper account (`DU…`) unless
+  `live: true`. Mismatch = no orders, and it says so.
+- Reconnects on its own; the ticket and the Ticket window show "IBKR: connected / not connected"; no entries while
+  not connected. A lost connection mid-trade is announced (the exits keep working at IBKR).
+- Every order Jarvis places carries `orderRef = "jarvis"` and an OCA group name tagged with the trade.
+
+### Entry (ticket, on Confirm)
+
+Same ticket and preview as today (CALL/PUT, 2|3, stop %, prices from TradingView's ask). The checks move to the
+IBKR account: connected, right account, market day 09:30 to the time exit, **no QQQ option position and no working
+QQQ option order in the IBKR account**, no entry in progress. Then:
+
+1. **BUY n at market** (plain, nothing attached). Wait for the fill (IBKR order events; give up after 5 s:
+   cancel what's unfilled, keep what filled).
+2. **Exits, at once, from IBKR's average fill price** `avg` (stop % as ticketed, PT1 +10%, PT2 +20%, prices
+   rounded to the cent like today), 1 contract each:
+   - 3 filled: `A {PT1, stop}`, `B {PT2, stop}`, `C {runner stop}`
+   - 2 filled: `A {PT1, stop}`, `C {runner stop}`
+   - 1 filled (partial fill): `C {stop}` only (the RuleBook's 1-contract rule: stop + time exit)
+3. Confirm all exits were accepted; announce "You're in, sir: 3 at 2.64. Stop 2.24, PT1 2.91, PT2 3.17."
+   If an exit is rejected: retry once; if still rejected, say loudly which contracts have no stop.
+
+### Management (`core/ibkr_trade.py`, new engine; replaces `core/split_rules.py`)
+
+Driven by IBKR's order and fill events, plus TradingView's bid for the trail start:
+
+| Event | Jarvis does |
+|---|---|
+| PT1 fills (IBKR cancels stop A) | raise the other stops to break-even (`avg + 0.03`) |
+| PT2 fills (IBKR cancels stop B) | runner: cancel its stop, place IBKR TRAIL 10% with the floor at +10% (see below) |
+| 2 contracts: bid reaches +20% after PT1 | runner: same switch to the trail |
+| Any stop fills | the rest keeps working; when flat, announce the result |
+| 15:30 ET (30 min before an early close) | cancel every exit, then sell what's left at market |
+| Deval moves or cancels an order himself (TradingView/TWS) | Jarvis stops managing that order and says so; warns if any contract is left with no stop |
+
+**Trail floor:** today's rule is stop = max(+10%, high × 0.90). An IBKR TRAIL alone would start at
+high × 0.90 (+8% at a +20% high). Jarvis sets the TRAIL's initial stop (`trailStopPrice`) to the +10% lock, so it
+starts there and only rises once high × 0.90 passes it. **Not yet tested on paper; first build task proves it.** If
+IBKR ignores it, the switch waits until the bid is at +22.3% (where high × 0.90 = +10%).
+
+Since the API doesn't report the trail's current level, Jarvis computes it (highest bid seen × 0.90, never below the
+floor) for the Ticket window, labelled as an estimate.
+
+### Failure handling
+
+- **Never re-send a buy.** An unclear buy result (no answer, disconnect) = read IBKR's positions, orders and
+  executions; whatever filled gets its exits; nothing is bought again.
+- An action on an order that already filled ("already filled", "cannot modify a filled order") is treated as that fill.
+- Stops are only ever raised; PT limits are never moved (so price protection can't cancel them).
+- Core restart mid-trade: the plan is saved (as the split rules do today) and rebuilt from IBKR's open orders
+  (`orderRef`, OCA groups), positions and today's executions.
+- IBKR connected but TradingView down: exits all still work; only the trail switch (needs the bid) waits, using
+  IBKR's own option quote if available, and Jarvis says it can't see prices.
+
+### What Deval sees
+
+- **TradingView:** his main username's IBKR connection shows the position and every Jarvis order on the chart as usual
+  (to be confirmed in the first second-username test).
+- **Ticket window / HUD:** IBKR connection status; the trade's orders (PT1, PT2, stops, trail estimate) and fills.
+- **Announcements:** as today ("PT1 sold 1 at 2.91, stop to 2.67", "Runner trailing at IBKR", "Closed: +$84").
+
+### What changes in Jarvis
+
+- **New:** `core/ibkr.py` (connection, account guard, order helpers), `core/ibkr_trade.py` (the trade engine).
+- **Changed:** `core/trade_entry.py` (checks against the IBKR account; builds the IBKR entry);
+  `core/trades.py` (routes the ticket to the IBKR engine; the RuleBook must ignore the ticket trade's position);
+  `core/static/ticket.js` (IBKR status, orders, trail estimate); `pyproject.toml` (`ib_async` pinned);
+  README (IB Gateway + second username setup).
+- **Removed:** the TradingView entry path: `enter` in `tv/trades.mjs`, `core/split_rules.py` and their tests.
+  `tv/trades.mjs` keeps streaming positions and quotes; the RuleBook keeps managing trades he enters himself.
+
+## Testing
+
+1. Unit tests for the engine with a fake IBKR (fills, partial fills, rejects, already-filled, reconnect, restart,
+   his manual changes, time exit, both sizes).
+2. Paper account through Jarvis itself (TWS paper, 7497), during market hours: 2 contracts, then 3, every step
+   including the trail switch and the 15:30 exit (with `exit_at` set earlier for the test, then removed).
+3. Live: second username in IB Gateway, `live: true`, **one 2-contract trade** with Deval watching; then 3.
+
+## Left to the builder
+
+Module boundaries inside the two new files; event plumbing between ib_async and the existing broadcast/announce
+code; the exact wording of announcements (in the style of today's); how the Ticket window lays out the order list.

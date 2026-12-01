@@ -21,7 +21,8 @@ keeps watching and adjusting everything in TradingView.
 - What works: a **plain market BUY** (filled in 0.10–0.17 s), then right after the fill, **1-contract sell orders in
   linked one-cancels-all (OCA) groups**, accepted 0.3–0.5 s after the fill, no "uncovered" or "both sides" reject:
   `A {PT1 limit, stop}`, `B {PT2 limit, stop}` (3 contracts only), `C {runner stop}`.
-- A PT fill cancels only its own stop; the other groups are untouched. Stops can be raised (modify) freely.
+- A PT fill cancels only its own stop; the other groups are untouched. A stop hit before PT1 fills all three stops
+  together (all at 1.16, ~1 s) and cancels PT1 and PT2: the whole position closes. Stops can be raised (modify) freely.
 - The runner can become an IBKR **trailing stop** (TRAIL, 10%): IBKR trails and triggers it by itself (at 1% it sold
   0.98 after a 0.99 high). But IBKR won't change a STP into a TRAIL, and a TRAIL added to the stop's OCA group dies
   when the old stop is cancelled; so the switch is **cancel the stop, then place the trail** (0.05 s apart in the test).

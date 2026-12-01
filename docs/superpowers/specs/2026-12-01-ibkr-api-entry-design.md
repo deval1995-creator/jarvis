@@ -113,6 +113,12 @@ automatically, no click:
   "Sir, I've protected your 3 at 2.64: stop 2.24, PT1 2.91, PT2 3.17."
 - From then on it's managed exactly like a ticket trade (table below).
 - 1 contract: stop only (+ time exit). More than 3: Jarvis doesn't touch it and says so.
+- **Only a BUY fill opens a trade to protect.** Paper prototype bug (1 Dec 15:07): it treated its own PT1 sale (3 -> 2)
+  as a new position and added a second set of exits, twice, leaving 4 stops on 1 contract (IBKR accepted them all, so
+  IBKR will NOT stop Jarvis over-covering). Rules: auto-protect triggers only on his BUY executions into a position
+  that had no Jarvis exits; a position that goes DOWN is never "new"; Jarvis's own exits (orderRef) count as exits;
+  and before placing anything Jarvis checks that its working stops on the contract would not exceed what he holds
+  (at most one stop per contract held).
 - **Caveat for Deval:** once Jarvis's sells are working, IBKR rejects any further buy on that contract ("both sides"
   rule), so he should buy all his contracts in one order. If he adds later anyway and IBKR rejects it, Jarvis says why.
 - Setting: `"ibkr": {"auto_protect": true}`; off = Jarvis never adds exits to trades he enters himself.

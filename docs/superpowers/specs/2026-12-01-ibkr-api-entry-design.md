@@ -34,10 +34,11 @@ keeps watching and adjusting everything in TradingView.
 
 ## Decisions made with Deval
 
-- **IBKR API, second username.** Jarvis connects to **IB Gateway** logged in with a **second IBKR username** on his
-  account, so his main username stays connected in TradingView and he sees and can move every order there.
-  (TWS on his main username would disconnect TradingView.) Development and testing use the **paper account** (TWS
-  paper, port 7497).
+- **IBKR API, two usernames.** Jarvis connects to **IB Gateway logged in with Deval's main username**; TradingView's
+  IBKR connection moves to a **second username** on the same account, so he still sees and can move every order
+  there. (IBKR allows one session per username.) Consequence: logging the main username into anything else (TWS,
+  the IBKR mobile app, a second Gateway) disconnects Jarvis; Jarvis must say so at once. Development and testing
+  use the **paper account** (TWS paper, port 7497).
 - **IBKR does the trailing:** Jarvis switches the runner to an IBKR 10% trailing stop once (when the bid reaches
   +20%); IBKR trails it from there.
 - Everything else is as already decided for the ticket: HUD button only (no voice entry, no Claude tool), market
@@ -126,8 +127,8 @@ floor) for the Ticket window, labelled as an estimate.
 
 ### What Deval sees
 
-- **TradingView:** his main username's IBKR connection shows the position and every Jarvis order on the chart as usual
-  (to be confirmed in the first second-username test).
+- **TradingView:** its IBKR connection (second username) shows the position and every Jarvis order on the chart as usual
+  (to be confirmed on the first day with the second username).
 - **Ticket window / HUD:** IBKR connection status; the trade's orders (PT1, PT2, stops, trail estimate) and fills.
 - **Announcements:** as today ("PT1 sold 1 at 2.91, stop to 2.67", "Runner trailing at IBKR", "Closed: +$84").
 
@@ -147,7 +148,7 @@ floor) for the Ticket window, labelled as an estimate.
    his manual changes, time exit, both sizes).
 2. Paper account through Jarvis itself (TWS paper, 7497), during market hours: 2 contracts, then 3, every step
    including the trail switch and the 15:30 exit (with `exit_at` set earlier for the test, then removed).
-3. Live: second username in IB Gateway, `live: true`, **one 2-contract trade** with Deval watching; then 3.
+3. Live: main username in IB Gateway, second username in TradingView, `live: true`, **one 2-contract trade** with Deval watching; then 3.
 
 ## Left to the builder
 

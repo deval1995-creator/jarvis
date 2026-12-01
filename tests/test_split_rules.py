@@ -992,3 +992,19 @@ def test_a_second_different_rules_error_is_announced_too():
     w.split.result = bang
     asyncio.run(w.handle({"type": "result", "req": "split-1", "ok": True}))   # a different one: said
     assert len([t for t in said if "error" in t]) == 2
+
+
+def test_an_accepted_entry_without_ids_is_watched_and_adopted():
+    """Paper (1 Dec 2026): placeOrder succeeded but gave no order ids. Not a refusal: watch for the fills, adopt."""
+    b = Broker()
+    sr = SplitRules(dict(CFG))
+    e = entry(3)
+    sr.expect(e)
+    b.apply(enter_cmd(e))
+    acts, ev = sr.result({"type": "result", "req": "enter-1", "ok": True, "ids": [None, None, None],
+                          "errors": [None, None, None]}, T0 + 1)
+    assert acts == [] and sr.entry is None and len(sr.lost) == 1
+    assert not any("refused" in t for t in texts(ev))
+    b.fill_entries(at=T0 + 1)
+    acts, ev = sr.step(b.snap(), T0 + 2)
+    assert sr.plan is not None and sr.lost == [] and len(sr.plan.legs) == 3

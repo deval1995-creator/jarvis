@@ -514,6 +514,11 @@ class SplitRules:
             if e is not self.entry:  # already lost track of: keep watching for its fills
                 return [], []
             return self._lose("Sir, I can't tell if the entry went in; I'm watching for its fills.")
+        if res.get("ok") and not any(ids) and not errors:  # accepted, but the broker gave no ids (TradingView Paper)
+            if e is not self.entry:
+                return [], []
+            return self._lose("Sir, the entry went in but the broker gave me no order ids; I'm watching for its fills.",
+                              title="Entry sent")
         if not res.get("ok") or not any(ids):
             if e is self.entry:
                 self.entry = None

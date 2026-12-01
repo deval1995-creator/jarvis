@@ -59,9 +59,10 @@ keeps watching and adjusting everything in TradingView.
 - **Goals:** one Confirm buys 2 or 3 at one price; PT1/PT2 and all stops rest at IBKR within ~0.5 s of the fill;
   break-even, lock, trail and the 15:30 exit as today; Jarvis's announcements and the Ticket window show it all;
   the orders show in TradingView as normal IBKR orders.
-- **Non-goals:** trades he enters himself (they stay on the RuleBook through TradingView, unchanged); any symbol other
+- **Non-goals:** trades he enters himself WITH his own stop or target (they stay on the RuleBook through
+  TradingView, unchanged); any symbol other
   than today's QQQ options; voice or LLM entry; limit entries; automatic IB Gateway login.
-- **Anti-goals:** buying without that one Confirm; ever re-sending a buy after an unclear result; sell orders that
+- **Anti-goals:** buying without that one Confirm (Jarvis adds exits to his own buys, never buys); ever re-sending a buy after an unclear result; sell orders that
   can exceed the position; contracts left without a stop without Jarvis saying so loudly; trading the live account
   when the config says paper (or the reverse).
 
@@ -93,6 +94,24 @@ QQQ option order in the IBKR account**, no entry in progress. Then:
    - 1 filled (partial fill): `C {stop}` only (the RuleBook's 1-contract rule: stop + time exit)
 3. Confirm all exits were accepted; announce "You're in, sir: 3 at 2.64. Stop 2.24, PT1 2.91, PT2 3.17."
    If an exit is rejected: retry once; if still rejected, say loudly which contracts have no stop.
+
+### Manual entry: Deval buys himself, Jarvis adds the exits
+
+Deval may also buy 2 or 3 contracts himself (TradingView, second username) with **no target and no stop**. Jarvis sees
+the new position through the API (account-wide positions, orders and executions) and adds the same exits itself,
+automatically, no click:
+
+- Only when **all** hold: today's QQQ option, long 1–3 contracts, opened today in the session before the time exit,
+  and **no working sell order on that contract** (his own stop or target = he's managing it; Jarvis leaves it to
+  him and the RuleBook's arm offer, as today).
+- Jarvis waits **1.5 s after the last buy fill** (he may be buying in pieces), then places the exits exactly as
+  for a ticket trade, priced from IBKR's average cost, stop at the ticket's default % (15%), and announces it:
+  "Sir, I've protected your 3 at 2.64: stop 2.24, PT1 2.91, PT2 3.17."
+- From then on it's managed exactly like a ticket trade (table below).
+- 1 contract: stop only (+ time exit). More than 3: Jarvis doesn't touch it and says so.
+- **Caveat for Deval:** once Jarvis's sells are working, IBKR rejects any further buy on that contract ("both sides"
+  rule), so he should buy all his contracts in one order. If he adds later anyway and IBKR rejects it, Jarvis says why.
+- Setting: `"ibkr": {"auto_protect": true}`; off = Jarvis never adds exits to trades he enters himself.
 
 ### Management (`core/ibkr_trade.py`, new engine; replaces `core/split_rules.py`)
 

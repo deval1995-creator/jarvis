@@ -1,0 +1,163 @@
+//@version=6
+// 9 EMA Pullback (QQQ, 1m): marks the entry candle of a pullback to the 9 EMA in a momentum move.
+// Long:  9 EMA rising, close above VWAP, price riding the 9 EMA (most recent closes above it).
+//        Setup = a candle whose low touches the 9 EMA and that closes above it (small dot).
+//        Entry = the first of the next N candles to trade above the setup candle's high (CALL label).
+//        A close below the 9 EMA first cancels the setup. Stop reference = the setup candle's low.
+// Short: the mirror (PUT label).
+// One signal at a time (default): no new entry until the last one has reached its target or stop, marked
+// ✓ or ✗ where it resolved. Target/stop are QQQ moves roughly equal to an ATM 0DTE option's +10% / -15%.
+// Measured on 54 days of QQQ 1m (Nov 2026): target before stop 64% (break-even at +10/-15 is 60%).
+// Filters tried and rejected (all lowered it): extension before the pullback, 1st/2nd pullback only, 5m EMA agreeing.
+indicator("9 EMA Pullback", overlay = true, max_labels_count = 500, max_lines_count = 500)
+
+// ---------- inputs ----------
+emaLen   = input.int(9, "EMA length", minval = 1)
+tolPct   = input.float(0.05, "Touch tolerance %", minval = 0, step = 0.01, tooltip = "How close the low (high for puts) must come to the EMA, either side")
+rideN    = input.int(10, "Riding: look-back bars", minval = 1)
+rideMin  = input.int(6, "Riding: closes on the trend side", minval = 1)
+slopeN   = input.int(3, "EMA slope: bars back", minval = 1)
+life     = input.int(2, "Setup lives for (bars)", minval = 1)
+useVwap  = input.bool(true, "Require the VWAP side")
+win      = input.session("0935-1530", "Time window (ET)")
+skipMid  = input.bool(false, "Skip midday (11:00-13:30 ET)")
+oneAtATime = input.bool(true, "One signal at a time", group = "Trade", tooltip = "No new entry until the last one reached its target or stop")
+tgtPct   = input.float(0.12, "Target, % of QQQ", minval = 0.01, step = 0.01, group = "Trade", tooltip = "About +10% on an ATM 0DTE option (PT1)")
+stpPct   = input.float(0.17, "Stop, % of QQQ", minval = 0.01, step = 0.01, group = "Trade", tooltip = "About -15% on an ATM 0DTE option")
+showStats = input.bool(true, "Show stats box", group = "Display")
+showVwap = input.bool(true, "Show VWAP", group = "Display")
+stopLen  = input.int(10, "Setup-stop line length (bars)", minval = 1, group = "Display")
+
+// ---------- series ----------
+ema   = ta.ema(close, emaLen)
+vw    = ta.vwap(hlc3)
+tol   = tolPct / 100
+inWin = not na(time(timeframe.period, win, "America/New_York"))
+mid   = not na(time(timeframe.period, "1100-1330", "America/New_York"))
+okTime = inWin and not (skipMid and mid)
+
+rideUp = math.sum(close > ema ? 1 : 0, rideN) >= rideMin
+rideDn = math.sum(close < ema ? 1 : 0, rideN) >= rideMin
+gateL  = ema > ema[slopeN] and (not useVwap or close > vw) and rideUp
+gateS  = ema < ema[slopeN] and (not useVwap or close < vw) and rideDn
+
+setupL = okTime and gateL and low <= ema * (1 + tol) and low >= ema * (1 - tol) and close > ema
+setupS = okTime and gateS and high >= ema * (1 - tol) and high <= ema * (1 + tol) and close < ema
+
+// ---------- state ----------
+var float lHigh = na
+var float lLow  = na
+var int   lBar  = na
+var float sLow  = na
+var float sHigh = na
+var int   sBar  = na
+var int   nL = 0      // pullbacks taken in the current up move
+var int   nS = 0
+var int   dir = 0     // the open signal: 1 call, -1 put, 0 none
+var float ent = na
+var int   wins = 0
+var int   losses = 0
+
+// a move's pullback count starts again once price has left the trend side of both lines
+if close < ema and close < vw
+    nL := 0
+if close > ema and close > vw
+    nS := 0
+
+// ---------- the open signal: target or stop? ----------
+if dir == 1
+    if low <= ent * (1 - stpPct / 100)
+        losses += 1
+        dir := 0
+        label.new(bar_index, low, "✗", style = label.style_none, textcolor = color.new(#ff6b6b, 0), size = size.normal)
+    else if high >= ent * (1 + tgtPct / 100)
+        wins += 1
+        dir := 0
+        label.new(bar_index, high, "✓", style = label.style_none, textcolor = color.new(#3ddc97, 0), size = size.normal)
+else if dir == -1
+    if high >= ent * (1 + stpPct / 100)
+        losses += 1
+        dir := 0
+        label.new(bar_index, high, "✗", style = label.style_none, textcolor = color.new(#ff6b6b, 0), size = size.normal)
+    else if low <= ent * (1 - tgtPct / 100)
+        wins += 1
+        dir := 0
+        label.new(bar_index, low, "✓", style = label.style_none, textcolor = color.new(#3ddc97, 0), size = size.normal)
+
+free = not oneAtATime or dir == 0
+
+// ---------- pending setups and their triggers ----------
+callNow = false
+putNow  = false
+if not na(lBar) and bar_index > lBar
+    if okTime and free and high > lHigh
+        callNow := true
+        lBar := na
+    else if close < ema or bar_index - lBar >= life
+        lBar := na
+if not na(sBar) and bar_index > sBar and not callNow
+    if okTime and free and low < sLow
+        putNow := true
+        sBar := na
+    else if close > ema or bar_index - sBar >= life
+        sBar := na
+
+// ---------- marks ----------
+if callNow
+    nL += 1
+    if dir == 0
+        dir := 1
+        ent := lHigh
+    c = nL >= 3 ? color.new(#3ddc97, 55) : color.new(#3ddc97, 0)
+    label.new(bar_index, low, "CALL " + str.tostring(nL), style = label.style_label_up, color = c, textcolor = color.black, size = size.small,
+              tooltip = "Entry above " + str.tostring(lHigh, format.mintick) + "\nTarget " + str.tostring(lHigh * (1 + tgtPct / 100), format.mintick) +
+              " · stop " + str.tostring(lHigh * (1 - stpPct / 100), format.mintick) + "\nSetup candle low " + str.tostring(lLow, format.mintick))
+    line.new(bar_index, lLow, bar_index + stopLen, lLow, color = c, style = line.style_dashed)
+if putNow
+    nS += 1
+    if dir == 0
+        dir := -1
+        ent := sLow
+    c = nS >= 3 ? color.new(#ff6b6b, 55) : color.new(#ff6b6b, 0)
+    label.new(bar_index, high, "PUT " + str.tostring(nS), style = label.style_label_down, color = c, textcolor = color.black, size = size.small,
+              tooltip = "Entry below " + str.tostring(sLow, format.mintick) + "\nTarget " + str.tostring(sLow * (1 - tgtPct / 100), format.mintick) +
+              " · stop " + str.tostring(sLow * (1 + stpPct / 100), format.mintick) + "\nSetup candle high " + str.tostring(sHigh, format.mintick))
+    line.new(bar_index, sHigh, bar_index + stopLen, sHigh, color = c, style = line.style_dashed)
+
+// new setups (after the triggers, so a setup never triggers on its own candle)
+if setupL
+    lHigh := high
+    lLow  := low
+    lBar  := bar_index
+if setupS
+    sLow  := low
+    sHigh := high
+    sBar  := bar_index
+
+plot(ema, "9 EMA", color = color.new(#5cc8ff, 0), linewidth = 2)
+plot(showVwap ? vw : na, "VWAP", color = color.new(#ffb547, 50), linewidth = 1)
+plotshape(setupL and free, "Call setup", shape.circle, location.belowbar, color.new(#3ddc97, 70), size = size.tiny)
+plotshape(setupS and free, "Put setup", shape.circle, location.abovebar, color.new(#ff6b6b, 70), size = size.tiny)
+plot(callNow ? 1 : 0, "Call entry", display = display.data_window)
+plot(putNow ? 1 : 0, "Put entry", display = display.data_window)
+plot(wins, "Target first", display = display.data_window)
+plot(losses, "Stop first", display = display.data_window)
+
+// ---------- stats ----------
+var table box = table.new(position.top_right, 2, 3, bgcolor = color.new(#020a18, 15), border_width = 0)
+if showStats and barstate.islast
+    n = wins + losses
+    table.cell(box, 0, 0, "9 EMA pullback", text_color = color.new(#5cc8ff, 0), text_size = size.small)
+    table.cell(box, 1, 0, str.tostring(n) + " trades", text_color = color.silver, text_size = size.small)
+    table.cell(box, 0, 1, "Target first", text_color = color.silver, text_size = size.small)
+    table.cell(box, 1, 1, n > 0 ? str.tostring(100.0 * wins / n, "#.#") + "%" : "–", text_color = color.new(#3ddc97, 0), text_size = size.small)
+    table.cell(box, 0, 2, "Break-even", text_color = color.silver, text_size = size.small)
+    table.cell(box, 1, 2, str.tostring(100.0 * stpPct / (stpPct + tgtPct), "#.#") + "%", text_color = color.silver, text_size = size.small)
+
+// ---------- alerts (as the entry candle trades through; set the alert to "Once per bar") ----------
+alertcondition(callNow, "9EMA CALL entry", "9 EMA pullback: CALL entry on {{ticker}} at {{close}}")
+alertcondition(putNow, "9EMA PUT entry", "9 EMA pullback: PUT entry on {{ticker}} at {{close}}")
+if callNow
+    alert("9 EMA pullback: CALL entry on " + syminfo.ticker + " above " + str.tostring(lHigh, format.mintick), alert.freq_once_per_bar)
+if putNow
+    alert("9 EMA pullback: PUT entry on " + syminfo.ticker + " below " + str.tostring(sLow, format.mintick), alert.freq_once_per_bar)

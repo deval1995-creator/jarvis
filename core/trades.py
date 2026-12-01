@@ -3,8 +3,9 @@
 `tv/trades.mjs` streams TradingView's broker connection (Interactive Brokers): open
 positions, working orders, today's fills and the daily P&L. This module turns those
 readings into the HUD's Position panel and entry / exit announcements (written and
-spoken). Orders are only ever sent by the trade rules (core/trade_rules.py), and only
-after Deval arms them for a trade.
+spoken). Orders are only ever sent by the trade rules (core/trade_rules.py), after Deval
+arms them for a trade, and by the HUD's entry ticket (core/trade_entry.py), only on his Confirm.
+A trade entered from the ticket is managed by the split rules (core/split_rules.py) instead.
 
 When it can't see your account (TradingView closed, broker disconnected), the panel
 says so; it never shows "flat" for a blind spot.
@@ -13,6 +14,7 @@ says so; it never shows "flat" for a blind spot.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -230,7 +232,7 @@ class Tracker:
             parts.append(f"target {price(target)}")
         text = ", ".join(parts)
         warn = "" if stop is not None else " No stop is working."
-        return {"kind": "entry", "title": "Trade opened", "text": text + "." + warn,
+        return {"kind": "entry", "symbol": p["symbol"], "title": "Trade opened", "text": text + "." + warn,
                 "say": f"You're in, sir: {text}.{' There is no stop on it.' if warn else ''}", "level": "info" if stop else "warn"}
 
     @staticmethod
@@ -278,41 +280,80 @@ class TradeWatcher:
     """Runs tv/trades.mjs for as long as the Core runs; restarts it if it dies."""
 
     def __init__(self, broadcast: Callable[[dict], Awaitable[None]] | None = None,
-                 announce: Callable[..., Awaitable[None]] | None = None, rules=None):
+                 announce: Callable[..., Awaitable[None]] | None = None, rules=None, split=None):
+        from core.split_rules import SplitRules
+        from core.trade_entry import TicketDesk
         from core.trade_rules import RuleBook
 
         self.tracker = Tracker()
         self.rules = rules or RuleBook()
+        self.split = split or SplitRules(self.rules.cfg)  # a trade entered from the ticket (one bracket per contract)
+        self.desk = TicketDesk(self.rules.cfg)  # the HUD's entry ticket (core/trade_entry.py)
+        self.pending_entry: dict | None = None  # a confirmed entry not yet resolved
+        self.snap: dict = {"status": "starting"}  # the latest reading, whatever it says
+        self.watching: list[str] | None = None  # what the `watch` command last asked to quote
+        self.watch_sent_at = 0.0
+        self._watch_req = itertools.count(1)
         self.broadcast = broadcast
         self.announce = announce
         self.proc: asyncio.subprocess.Process | None = None
+        self.rules_failing: set[str] = set()  # rules calls that raised last time (said once, until that call works)
 
     def status(self) -> dict:
         s = dict(self.tracker.state)
         if s.get("status") == "ok" and time.time() - self.tracker.updated > STALE_SECONDS:
             s = {"status": "stale", "text": STATUS_TEXT["stale"], "positions": []}
         s["updated"] = self.tracker.updated or None
-        s["rules"] = self.rules.public()
+        s["rules"] = self._engine().public()
+        s["ticket"] = {"stop_pct_default": self.desk.stop_pct_default()}  # pre-fills the HUD ticket's stop %
         return s
 
     async def handle(self, snap: dict) -> None:
+        if snap.get("type") == "result" and str(snap.get("req", "")).startswith(("enter-", "watch-")):
+            await self._entry_result(snap)
+            return
         before = json.dumps(self._public(), sort_keys=True, default=str)
         if snap.get("type") == "result":  # an order command answered
             log.info("trade rules: result %s", snap)
-            actions, rule_events = self.rules.result(snap)
+            engine = self.split if str(snap.get("req", "")).startswith("split-") else self.rules
+            actions, rule_events = self._rules_call(engine.result, snap)
             events = []
         else:
-            managed = self.rules.plan.symbol if self.rules.plan else None
-            actions, rule_events = self.rules.step(snap)
-            events = self.tracker.update(snap)
-            # the rules announce their own sales ("PT1 filled ..."); don't also say "Trimmed the position"
-            events = [e for e in events if not (e["kind"] == "resize" and e.get("symbol") == managed and e.get("down"))]
+            self.snap = snap
+            await self._watch(snap)
+            engine = self._engine()
+            split = engine is self.split
+            managed = engine.plan.symbol if engine.plan else (self.split.entry or {}).get("symbol") if split else None
+            stepped, lost_events = False, []
+            if not split and self.split.lost:  # an entry it lost track of earlier today: its fills may show up now
+                lost_acts, lost_events = self._rules_call(self.split.step, snap)
+                if self.split.active():  # adopted: the split rules manage it from here
+                    engine, split, stepped = self.split, True, True
+                    managed = self.split.plan.symbol if self.split.plan else managed
+                    actions, rule_events, lost_events = lost_acts, lost_events, []
+                else:
+                    await self._send(lost_acts, self.split)  # e.g. cancelling its unfilled buys
+            if not stepped:  # otherwise the rule book, as for any trade he enters himself
+                actions, rule_events = self._rules_call(engine.step, snap)
+            rule_events = lost_events + rule_events
+            if self.split.handover:  # he took over a split trade: keep his stops no bigger than what he holds
+                self.rules.guard, self.split.handover = self.split.handover, None
+
+            def theirs(e: dict) -> bool:
+                """The rules announce their own sales ("PT1 sold ..."), so don't also say "Trimmed the position";
+                the split rules also announce the entry and its fills ("You're in, sir: 3 at ...")."""
+                if not managed or e.get("symbol") != managed:
+                    return False
+                return (e["kind"] == "resize" and (e.get("down") or split)) or (e["kind"] == "entry" and split)
+
+            events = [e for e in self.tracker.update(snap) if not theirs(e)]
             offer = self.rules.offer
             for e in events:
                 if e["kind"] == "entry" and offer and offer.get("allowed"):
                     e["text"] += " Arm the rules?"
                     e["say"] += " Shall I arm the rules?"
-        await self._send(actions)
+        await self._send(actions, engine)
+        self._sync_pending()
         for e in events + rule_events:
             await self._say(e)
         if self.broadcast and (events or rule_events or json.dumps(self._public(), sort_keys=True, default=str) != before):
@@ -321,7 +362,14 @@ class TradeWatcher:
     async def rules_action(self, action: str) -> dict:
         """Arm, disarm or decline the trade rules (from the panel's buttons or Jarvis's tool)."""
         err = None
-        if action == "arm":
+        engine = self._engine()
+        if engine is self.split:  # a trade entered from the ticket: its rules armed themselves
+            if action not in ("arm", "disarm", "decline"):
+                return {"ok": False, "error": f"unknown action {action}"}
+            actions, events = self.split.disarm() if action == "disarm" else ([], [])
+            if action == "arm":
+                err = "The rules are already running for this trade."
+        elif action == "arm":
             actions, events, err = self.rules.arm()
         elif action == "disarm":
             actions, events = self.rules.disarm()
@@ -330,26 +378,108 @@ class TradeWatcher:
             actions, events = [], []
         else:
             return {"ok": False, "error": f"unknown action {action}"}
-        await self._send(actions)
+        await self._send(actions, engine)
         for e in events:
             await self._say(e)
         if self.broadcast:
             await self.broadcast({"type": "position", **self.status()})
-        return {"ok": err is None, "error": err, "rules": self.rules.public()}
+        return {"ok": err is None, "error": err, "rules": self._engine().public()}
 
-    async def _send(self, actions: list[dict]) -> None:
+    async def ticket(self, side, qty, stop_pct, now: float | None = None) -> dict:
+        """The HUD's entry ticket: a preview with a single-use token (core/trade_entry.py)."""
+        return self.desk.preview(side, qty, stop_pct, self.snap, now or time.time(), pending=self.pending_entry)
+
+    async def confirm_ticket(self, token: str, now: float | None = None) -> dict:
+        """Deval clicked Confirm: every rule is checked again on the latest reading, then the entry goes out."""
+        cmd, err = self.desk.confirm(token, self.snap, now or time.time(), pending=self.pending_entry)
+        if err:
+            return {"ok": False, "error": err}
+        self.pending_entry = self.desk.entry  # the split rules take it from here, and say when it's done
+        self.split.expect(self.pending_entry)
+        log.info("trade entry: %s", cmd)
+        try:
+            await self.send(cmd)
+        except Exception as e:
+            log.exception("couldn't send the entry")
+            self.split.expect(None)
+            self.pending_entry = None
+            return {"ok": False, "error": f"The trade watcher isn't running ({e})."}
+        return {"ok": True, "error": None}
+
+    async def send(self, cmd: dict) -> None:
+        """Write one command line to tv/trades.mjs. Raises if the watcher isn't running."""
+        if not (self.proc and self.proc.stdin):
+            raise RuntimeError("no watcher process")
+        self.proc.stdin.write((json.dumps(cmd) + "\n").encode())
+        await self.proc.stdin.drain()
+
+    async def _watch(self, snap: dict) -> None:
+        """Keep tv/trades.mjs quoting today's ATM call and put (and QQQ), so the ticket is instant."""
+        now = snap["at"] / 1000 if isinstance(snap.get("at"), (int, float)) else time.time()
+        want = self.desk.watch_symbols(snap, now)
+        if want is None:
+            return
+        lost = "NASDAQ:QQQ" not in (snap.get("quotes") or {}) and now - self.watch_sent_at > 5  # e.g. TradingView reloaded
+        if want == self.watching and not lost:
+            return
+        self.watching, self.watch_sent_at = want, now
+        try:
+            await self.send({"cmd": "watch", "req": f"watch-{next(self._watch_req)}", "symbols": want})
+        except Exception:
+            log.exception("couldn't send the watch list")
+            self.watching = None
+
+    async def _entry_result(self, res: dict) -> None:
+        log.info("trade entry: result %s", res)
+        if str(res.get("req")).startswith("watch-"):
+            if not res.get("ok"):
+                self.watching = None  # ask again on the next reading
+            return
+        actions, events = self._rules_call(self.split.result, res)
+        await self._send(actions, self.split)
+        self._sync_pending()
+        for e in events:
+            await self._say(e)
+        if self.broadcast:
+            await self.broadcast({"type": "position", **self.status()})
+
+    def _engine(self):
+        """The split rules while they hold an entry or a plan; otherwise the rule book, as for a trade he enters himself."""
+        return self.split if self.split.active() else self.rules
+
+    def _sync_pending(self) -> None:
+        """The confirmed entry stays pending (no new ticket) only while the split rules are still waiting on it."""
+        if self.pending_entry and not (self.split.entry and self.split.entry.get("req") == self.pending_entry["req"]):
+            self.pending_entry = None
+
+    async def _send(self, actions: list[dict], engine=None) -> None:
+        engine = engine or self.rules
         for a in actions:
             log.info("trade rules: %s", a)
-            line = {k: v for k, v in a.items() if k in ("cmd", "req", "symbol", "kind", "qty", "price", "id")}
+            line = {k: v for k, v in a.items() if k in ("cmd", "req", "symbol", "kind", "qty", "price", "id", "entry_ids")}
             try:
-                assert self.proc and self.proc.stdin
-                self.proc.stdin.write((json.dumps(line) + "\n").encode())
-                await self.proc.stdin.drain()
+                await self.send(line)
             except Exception as e:
                 log.exception("couldn't send an order command")
-                more_a, more_e = self.rules.result({"req": a["req"], "ok": False, "error": f"watcher not running ({e})"})
+                more_a, more_e = self._rules_call(engine.result, {"req": a["req"], "ok": False, "error": f"watcher not running ({e})"})
                 for ev in more_e:
                     await self._say(ev)
+
+    def _rules_call(self, fn, arg) -> tuple[list[dict], list[dict]]:
+        """Run one step or result of the rules. One bad reading must never take the watcher down (the same reading
+        would only come round again): log it, say so once, and carry on with the next reading."""
+        name = getattr(fn, "__qualname__", repr(fn))
+        try:
+            out = fn(arg)
+        except Exception:
+            log.exception("trade rules failed on %s", str(arg)[:500])
+            if name in self.rules_failing:  # this function's failure was already said; another's still is
+                return [], []
+            self.rules_failing.add(name)
+            text = "Sir, my trade rules hit an error on a reading. I'm carrying on; keep an eye on the position."
+            return [], [{"title": "Rules error", "text": text, "say": text, "level": "warn"}]
+        self.rules_failing.discard(name)
+        return out
 
     async def _say(self, e: dict) -> None:
         log.info("trade: %s", e["text"])
@@ -360,12 +490,13 @@ class TradeWatcher:
                 log.exception("trade announcement failed")
 
     def _public(self) -> dict:
-        return {**self.tracker.state, "rules": self.rules.public()}
+        return {**self.tracker.state, "rules": self._engine().public()}
 
     async def run(self) -> None:
         backoff = 5
         while True:
             started = time.time()
+            self.watching = None  # a new watcher process: send the watch list again
             try:
                 self.proc = await asyncio.create_subprocess_exec(
                     "node", str(WATCHER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,

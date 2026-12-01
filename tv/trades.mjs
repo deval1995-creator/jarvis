@@ -11,8 +11,10 @@
 // commands on stdin, one JSON line each. Every command is checked here again, against the live
 // account, before it goes to the broker: only the brokers in JARVIS_TRADES_BROKERS (default:
 // paper), only SELL orders against a LONG position he holds, never more than he holds, stops
-// and limits only (plus closing the position at market for the time exit). Nothing that buys,
-// adds or reverses can pass.
+// and limits only (plus closing the position at market for the time exit). The one buy is `enter`
+// (sent only after he confirms the HUD ticket): 2 or 3 single-contract market orders on a QQQ
+// option expiring today, each with its own stop (and target), before 15:30 New York, and only
+// when he holds no QQQ option and no QQQ option buy is working. Nothing else that buys, adds or reverses can pass. `watch` only streams quotes.
 //
 //   node tv/trades.mjs            watch (the Core runs this and reads the lines)
 //   node tv/trades.mjs once       one snapshot, then exit
@@ -77,10 +79,14 @@ const SNAPSHOT = `(async () => {
              side: p.side === -1 ? 'short' : 'long', avg: num(p.avgPrice), pl, last: live(p.symbol) ?? num(p.last),
              bid: J && J.quotes[p.symbol] ? num(J.quotes[p.symbol].bid) : null };  // what he could sell at now: the trail follows it
   });
-  if (J) {  // stream quotes for open contracts only
-    const want = new Set(open.map((p) => p.symbol));
+  const held = new Set(open.map((p) => p.symbol));
+  const watched = J && J.watch ? new Set([...J.watch, 'NASDAQ:QQQ']) : new Set();  // the entry ticket's contracts
+  if (J) {  // stream quotes for open contracts and watched ones only
+    J.held = held;
+    const want = new Set([...held, ...watched]);
     for (const sym of want) if (!J.subs.has(sym)) {
-      const fn = (s, d) => { J.quotes[sym] = Object.assign(J.quotes[sym] || {}, d); J.ping(); };
+      // a tick on a held contract pushes a reading at once; watched ones are read on the next poll (1 s)
+      const fn = (s, d) => { J.quotes[sym] = Object.assign(J.quotes[sym] || {}, d); if (J.held && J.held.has(sym)) J.ping(); };
       J.subs.set(sym, fn);
       try { b.subscribeRealtime(sym, fn); } catch {}
     }
@@ -88,6 +94,11 @@ const SNAPSHOT = `(async () => {
       try { b.unsubscribeRealtime(sym, fn); } catch {}
       J.subs.delete(sym); delete J.quotes[sym];
     }
+  }
+  const quotes = {};
+  for (const sym of watched) {
+    const q = (J && J.quotes[sym]) || {};
+    quotes[sym] = { bid: num(q.bid), ask: num(q.ask), last: num(q.trade) };
   }
   const TYPE = { 1: 'limit', 2: 'market', 3: 'stop', 4: 'stop_limit' };
   const o = (orders || []).map((x) => ({
@@ -105,7 +116,7 @@ const SNAPSHOT = `(async () => {
     }
   } catch {}
   let account = null; try { account = b.currentAccount(); } catch {}
-  return { status: 'ok', broker, broker_id: String(meta.id || ''), account, positions: open,
+  return { status: 'ok', broker, broker_id: String(meta.id || ''), account, positions: open, quotes,
            working: o.filter((x) => x.status === 6 || x.status === 4),   // working or being placed
            fills: o.filter((x) => x.status === 2).sort((a, z) => (a.time || 0) - (z.time || 0)), ...summary };
 })()`;
@@ -117,6 +128,11 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
   const ab = t && t._activeBroker;
   const b = ab && typeof ab.value === 'function' ? ab.value() : ab;
   if (!b) return { ok: false, error: 'no broker' };
+  if (cmd.cmd === 'watch') {  // quotes only: the snapshot streams these (plus QQQ) from now on
+    const J = window.__jarvisTrades || (window.__jarvisTrades = { quotes: {}, subs: new Map(), timer: 0 });
+    J.watch = (Array.isArray(cmd.symbols) ? cmd.symbols : []).filter((s) => typeof s === 'string' && s).slice(0, 10);
+    return { ok: true };
+  }
   const id = String((b.metainfo() || {}).id || '').toLowerCase();
   if (!allowed.some((a) => id.includes(a))) return { ok: false, error: 'broker ' + id + ' is not allowed for the rules' };
   if (b.connectionStatus() !== 1) return { ok: false, error: 'broker not connected' };
@@ -125,11 +141,52 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
   if (cmd.cmd === 'cancel') {  // cancelling a sell order only ever reduces risk; allowed with or without a position
     const o = find(cmd.id);
     if (!o) return { ok: true, note: 'already gone' };
-    if (o.symbol !== cmd.symbol || o.side !== -1) return { ok: false, error: 'not a sell order on ' + cmd.symbol };
+    // a BUY only when it's one of the rules' own unfilled entry orders (ids from the enter result)
+    const entry = o.side === 1 && Array.isArray(cmd.entry_ids) && cmd.entry_ids.map(String).includes(String(o.id));
+    if (o.symbol !== cmd.symbol || (o.side !== -1 && !entry)) return { ok: false, error: 'not a sell order or my entry on ' + cmd.symbol };
     const r = await b.cancelOrder(o.id);
     return { ok: r !== false };
   }
-  const pos = (await b.positions()).find((p) => p.symbol === cmd.symbol && p.qty);
+  const positions = await b.positions();
+  if (cmd.cmd === 'enter') {  // the only BUY: 2-3 market orders of 1 contract, each with its own stop (and TP)
+    const test = id.includes('paper') && typeof cmd.test_symbol === 'string' && cmd.test_symbol !== '' ? cmd.test_symbol : null;
+    const opt = /^OPRA:QQQ(\\d{6})[CP]\\d+(\\.\\d+)?$/.exec(String(cmd.symbol));
+    if (!opt && !(test !== null && cmd.symbol === test)) return { ok: false, error: 'entries are for QQQ options only, not ' + cmd.symbol };
+    if (cmd.side !== 1) return { ok: false, error: 'entries are long only' };
+    // today's expiry only (the paper test symbol has none), never before 09:30 and never at or after 15:30 New York time
+    // or the earlier exit time Python sends on an early-close day
+    const now = Date.now();
+    const ny = {};
+    for (const p of new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: '2-digit', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(now))) ny[p.type] = p.value;
+    if (opt && opt[1] !== ny.year + ny.month + ny.day) return { ok: false, error: 'only an option expiring today can be entered' };
+    if (Number(ny.hour) * 60 + Number(ny.minute) < 9 * 60 + 30) return { ok: false, error: 'too early to enter: before 09:30 New York' };
+    if (Number(ny.hour) * 60 + Number(ny.minute) >= 15 * 60 + 30) return { ok: false, error: 'too late to enter: past 15:30 New York' };
+    if (cmd.exit_by !== undefined && cmd.exit_by !== null && !(now < Number(cmd.exit_by))) return { ok: false, error: 'too late to enter: past the exit time' };
+    const legs = cmd.legs;
+    if (!Array.isArray(legs) || legs.length < 2 || legs.length > 3) return { ok: false, error: 'an entry is 2 or 3 contracts' };
+    const price = (x) => typeof x === 'number' && isFinite(x) && x > 0;
+    for (const l of legs) {
+      if (!l || !price(l.stop) || !(l.tp === null || (price(l.tp) && l.tp > l.stop))) return { ok: false, error: 'bad stop or target' };
+    }
+    // one QQQ option trade at a time: any strike or expiry counts (and, on paper, the test symbol)
+    const family = (s) => /^OPRA:QQQ/.test(String(s)) || (test !== null && s === test);
+    if (positions.some((p) => family(p.symbol) && p.qty)) return { ok: false, error: 'already in a QQQ option position' };
+    if (orders.some((o) => family(o.symbol) && o.side === 1 && (o.status === 6 || o.status === 4))) return { ok: false, error: 'a QQQ option buy is already working' };
+    const results = await Promise.all(legs.map(async (l) => {
+      const pre = { symbol: cmd.symbol, side: 1, qty: 1, type: 2, duration: { type: 'DAY' }, stopLoss: l.stop };
+      if (l.tp !== null) pre.takeProfit = l.tp;
+      try {
+        const r = await b.placeOrder(pre);
+        if (r === false) return { id: null, error: 'rejected by the broker' };
+        const oid = r && (r.orderId || r.id);
+        return { id: oid ? String(oid) : null, error: null };
+      } catch (e) { return { id: null, error: String((e && e.message) || e).slice(0, 200) }; }
+    }));
+    const errors = results.map((x) => x.error);
+    return { ok: errors.some((e) => e === null), ids: results.map((x) => x.id), errors };
+  }
+  const pos = positions.find((p) => p.symbol === cmd.symbol && p.qty);
   if (!pos) return { ok: false, error: 'no open position in ' + cmd.symbol };
   if (pos.side !== 1) return { ok: false, error: 'only long positions are managed' };
   const held = Math.abs(pos.qty);
@@ -138,9 +195,18 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
   const px = Number(cmd.price);
   // IBKR adds up every working sell order and rejects any that could leave him short, so never ask:
   // sell orders (other than the one being changed) plus this one must fit in what he holds.
+  // A bracket's stop and TP (same parentId) cancel each other, so a bracket counts once, at its larger leg.
   const sells = orders.filter((o) => o.symbol === cmd.symbol && o.side === -1 && o.status === 6);
-  const covered = (skip) => sells.filter((o) => String(o.id) !== String(skip))
-    .reduce((n, o) => n + Math.abs(Number(o.qty) - Number(o.filledQty || 0)), 0);
+  // covered(): what the working sells add up to; covered(id, q): the same with order id changed to q.
+  const covered = (id, q) => {
+    const groups = new Map();
+    for (const o of sells) {
+      const left = String(o.id) === String(id) ? q : Math.abs(Number(o.qty) - Number(o.filledQty || 0));
+      const key = o.parentId ? 'p' + o.parentId : 'o' + o.id;
+      groups.set(key, Math.max(groups.get(key) || 0, left));
+    }
+    return [...groups.values()].reduce((n, v) => n + v, 0);
+  };
   if (cmd.cmd === 'place') {
     if (!['limit', 'stop', 'market'].includes(cmd.kind)) return { ok: false, error: 'only limit, stop and market orders' };
     if (cmd.kind !== 'market' && !(px > 0)) return { ok: false, error: 'bad price' };
@@ -160,12 +226,21 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
     }
     return { ok: true, id: oid ? String(oid) : null };
   }
+  if (cmd.cmd === 'modify' && cmd.kind === 'limit') {  // a bracket's TP only
+    const o = find(cmd.id);
+    if (!o || o.status !== 6) return { ok: false, error: 'target order not working' };
+    if (o.symbol !== cmd.symbol || o.side !== -1 || o.type !== 1 || !o.parentId) return { ok: false, error: 'only my bracket targets can be modified' };
+    if (!(px > 0)) return { ok: false, error: 'bad price' };
+    if (covered(o.id, q) > held + 1e-9) return { ok: false, error: 'sell orders would add up to more than the ' + held + ' held' };
+    const r = await b.modifyOrder({ ...o, qty: q, limitPrice: px });
+    return r === false ? { ok: false, error: 'rejected by the broker' } : { ok: true, id: String(o.id) };
+  }
   if (cmd.cmd === 'modify') {
     const o = find(cmd.id);
     if (!o || o.status !== 6) return { ok: false, error: 'stop order not working' };
     if (o.symbol !== cmd.symbol || o.side !== -1 || (o.type !== 3 && o.type !== 4)) return { ok: false, error: 'only my sell stops can be modified' };
     if (!(px > 0)) return { ok: false, error: 'bad price' };
-    if (covered(o.id) + q > held + 1e-9) return { ok: false, error: 'sell orders would add up to more than the ' + held + ' held' };
+    if (covered(o.id, q) > held + 1e-9) return { ok: false, error: 'sell orders would add up to more than the ' + held + ' held' };
     const r = await b.modifyOrder({ ...o, qty: q, stopPrice: px });
     return r === false ? { ok: false, error: 'rejected by the broker' } : { ok: true, id: String(o.id) };
   }
@@ -181,16 +256,24 @@ let current = null;          // the live connection to TradingView
 let pushNow = () => {};      // ask the watch loop for an immediate reading
 let queue = Promise.resolve();
 
+// One command on the page over connection `c`. EXEC's own answer (done, or refused by its checks before anything
+// was placed) comes back as is. Once the command has gone to the page, a failure with no answer (CDP dropped or
+// timed out, the page threw) is marked `unsure: true`: orders may have gone out, so an `enter` must not be read as
+// refused (the Core keeps watching for its fills).
+async function execOn(c, cmd, allowed) {
+  if (!c) return { ok: false, error: 'not connected to TradingView' };  // nothing was sent
+  try {
+    const r = await c.Runtime.evaluate({ expression: EXEC(cmd, allowed), returnByValue: true, awaitPromise: true, timeout: 15000 });
+    if (r.exceptionDetails) return { ok: false, unsure: true, error: String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split('\n')[0].slice(0, 300) };
+    const v = r.result && r.result.value;
+    if (!v || typeof v !== 'object') return { ok: false, unsure: true, error: 'no answer from TradingView' };
+    return v;
+  } catch (e) { return { ok: false, unsure: true, error: String((e && e.message) || e).slice(0, 300) }; }
+}
+
 function runCommand(cmd) {
   queue = queue.then(async () => {
-    const res = { type: 'result', req: cmd.req, ok: false };
-    try {
-      if (!current) throw new Error('not connected to TradingView');
-      const r = await current.Runtime.evaluate({ expression: EXEC(cmd, ALLOWED), returnByValue: true, awaitPromise: true, timeout: 15000 });
-      if (r.exceptionDetails) throw new Error(String(r.exceptionDetails.exception?.description || r.exceptionDetails.text).split('\n')[0]);
-      Object.assign(res, r.result.value || {});
-    } catch (e) { res.error = String(e.message || e).slice(0, 300); }
-    out(res);
+    out({ ...(await execOn(current, cmd, ALLOWED)), type: 'result', req: cmd.req });
     pushNow();
   });
 }

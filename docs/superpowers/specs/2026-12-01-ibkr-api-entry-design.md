@@ -104,8 +104,12 @@ automatically, no click:
 - Only when **all** hold: today's QQQ option, long 1–3 contracts, opened today in the session before the time exit,
   and **no working sell order on that contract** (his own stop or target = he's managing it; Jarvis leaves it to
   him and the RuleBook's arm offer, as today).
-- Jarvis waits **1.5 s after the last buy fill** (he may be buying in pieces), then places the exits exactly as
-  for a ticket trade, priced from IBKR's average cost, stop at the ticket's default % (15%), and announces it:
+- **As fast as possible, push-driven:** Jarvis reacts to IBKR's pushed execution/position the instant his buy
+  fills, with no fixed wait. It waits only while his buy order is visible with contracts still unfilled (counting the
+  pushed executions too: the order's status can lag them by a few ms). It prices the exits from his fill price
+  (the position's average cost if no execution arrived), stop at the ticket's default % (15%), places them exactly
+  as for a ticket trade and announces it. Paper test 1 Dec: fill -> exits sent 5 ms -> all accepted 480 ms
+  (**485 ms total**):
   "Sir, I've protected your 3 at 2.64: stop 2.24, PT1 2.91, PT2 3.17."
 - From then on it's managed exactly like a ticket trade (table below).
 - 1 contract: stop only (+ time exit). More than 3: Jarvis doesn't touch it and says so.

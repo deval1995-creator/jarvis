@@ -1,0 +1,101 @@
+//@version=6
+// A+ checklist for QQQ 0DTE (1m chart). Rules from Deval's own trades (Oct-Nov 2026, 13 trades, 85% won):
+//   1. with the day's direction: price above today's 9:30 open for a call, below for a put
+//   2. right side of VWAP (regular session): above for a call, below for a put
+//   3. trade side of the 5m 9 EMA (last completed 5m candle): close above it for a call, below for a put
+//   4. before 11:00 ET
+//   trigger: price on the trade side of the 1m 9 EMA
+// A side is A+ when all five are true. Small sample: log your trades against it before trusting it.
+indicator("A+ Checklist", overlay = true, max_labels_count = 500)
+
+emaLen  = input.int(9, "EMA length", minval = 1)
+cutoff  = input.session("0930-1100", "A+ window (ET)")
+showBox = input.bool(true, "Show checklist box")
+boxPos  = input.string("top_right", "Box position", options = ["top_right", "bottom_right", "top_left", "bottom_left"])
+showMarks = input.bool(true, "Mark A+ candles")
+
+// ---------- today's 9:30 open and regular-session VWAP ----------
+rth = not na(time(timeframe.period, "0930-1600", "America/New_York"))
+var float dOpen = na
+var float pv = 0.0
+var float vv = 0.0
+if session.isfirstbar_regular  // works with extended hours on or off
+    dOpen := open
+    pv := 0.0
+    vv := 0.0
+if rth
+    pv += hlc3 * volume
+    vv += volume
+vwapR = vv > 0 ? pv / vv : na
+
+// ---------- the EMAs ----------
+ema1 = request.security(syminfo.tickerid, "1", ta.ema(close, emaLen))
+c1   = request.security(syminfo.tickerid, "1", close)
+// last COMPLETED 5m candle (no repainting)
+ema5 = request.security(syminfo.tickerid, "5", ta.ema(close, emaLen)[1], lookahead = barmerge.lookahead_on)
+c5   = request.security(syminfo.tickerid, "5", close[1], lookahead = barmerge.lookahead_on)
+
+inWin = not na(time(timeframe.period, cutoff, "America/New_York"))
+
+// ---------- the checks ----------
+dayC  = close > dOpen
+dayP  = close < dOpen
+vwC   = close > vwapR
+vwP   = close < vwapR
+e5C   = c5 > ema5
+e5P   = c5 < ema5
+trgC  = c1 > ema1
+trgP  = c1 < ema1
+ok    = rth and not na(dOpen)
+aCall = ok and inWin and dayC and vwC and e5C and trgC
+aPut  = ok and inWin and dayP and vwP and e5P and trgP
+
+// ---------- lines ----------
+plot(rth ? dOpen : na, "Today's 9:30 open", color = color.new(color.gray, 20), style = plot.style_linebr, linewidth = 1)
+plot(rth ? vwapR : na, "VWAP (regular session)", color = color.new(#ffb547, 10), style = plot.style_linebr, linewidth = 2)
+plot(ema1, "1m 9 EMA", color = color.new(#5cc8ff, 0), linewidth = 1)
+plot(ema5, "5m 9 EMA", color = color.new(#b388ff, 0), style = plot.style_stepline, linewidth = 2)
+
+// ---------- marks and alerts (on candle close) ----------
+newCall = aCall and not aCall[1] and barstate.isconfirmed
+newPut  = aPut and not aPut[1] and barstate.isconfirmed
+if showMarks and newCall
+    label.new(bar_index, low, "A+", style = label.style_label_up, color = color.new(#3ddc97, 0), textcolor = color.black, size = size.tiny,
+              tooltip = "A+ CALL: with the day, above VWAP, above the 5m 9 EMA, before 11:00, above the 1m 9 EMA")
+if showMarks and newPut
+    label.new(bar_index, high, "A+", style = label.style_label_down, color = color.new(#ff6b6b, 0), textcolor = color.black, size = size.tiny,
+              tooltip = "A+ PUT: with the day, below VWAP, below the 5m 9 EMA, before 11:00, below the 1m 9 EMA")
+alertcondition(newCall, "A+ CALL", "A+ CALL setup on {{ticker}} at {{close}}")
+alertcondition(newPut, "A+ PUT", "A+ PUT setup on {{ticker}} at {{close}}")
+
+// ---------- checklist box ----------
+pos = boxPos == "top_right" ? position.top_right : boxPos == "bottom_right" ? position.bottom_right :
+      boxPos == "top_left" ? position.top_left : position.bottom_left
+var table box = table.new(pos, 3, 8, bgcolor = color.new(#020a18, 10), border_width = 1, border_color = color.new(#5cc8ff, 70))
+mark(bool b) => b ? "✅" : "❌"
+txt = color.new(#cfe9ff, 0)
+if showBox and barstate.islast
+    table.cell(box, 0, 0, "A+ CHECKLIST", text_color = color.new(#5cc8ff, 0), text_size = size.small)
+    table.cell(box, 1, 0, "CALL", text_color = color.new(#3ddc97, 0), text_size = size.small)
+    table.cell(box, 2, 0, "PUT", text_color = color.new(#ff6b6b, 0), text_size = size.small)
+    table.cell(box, 0, 1, "Day (open " + (na(dOpen) ? "–" : str.tostring(dOpen, format.mintick)) + ")", text_color = txt, text_size = size.small, text_halign = text.align_left)
+    table.cell(box, 1, 1, ok ? mark(dayC) : "–", text_size = size.small)
+    table.cell(box, 2, 1, ok ? mark(dayP) : "–", text_size = size.small)
+    table.cell(box, 0, 2, "VWAP side", text_color = txt, text_size = size.small, text_halign = text.align_left)
+    table.cell(box, 1, 2, ok ? mark(vwC) : "–", text_size = size.small)
+    table.cell(box, 2, 2, ok ? mark(vwP) : "–", text_size = size.small)
+    table.cell(box, 0, 3, "5m 9 EMA side", text_color = txt, text_size = size.small, text_halign = text.align_left)
+    table.cell(box, 1, 3, ok ? mark(e5C) : "–", text_size = size.small)
+    table.cell(box, 2, 3, ok ? mark(e5P) : "–", text_size = size.small)
+    table.cell(box, 0, 4, "Before 11:00", text_color = txt, text_size = size.small, text_halign = text.align_left)
+    table.cell(box, 1, 4, mark(inWin), text_size = size.small)
+    table.cell(box, 2, 4, mark(inWin), text_size = size.small)
+    table.cell(box, 0, 5, "Trigger: 1m 9 EMA", text_color = txt, text_size = size.small, text_halign = text.align_left)
+    table.cell(box, 1, 5, ok ? mark(trgC) : "–", text_size = size.small)
+    table.cell(box, 2, 5, ok ? mark(trgP) : "–", text_size = size.small)
+    verdict = aCall ? "A+ CALL" : aPut ? "A+ PUT" : "no A+"
+    vcol = aCall ? color.new(#3ddc97, 0) : aPut ? color.new(#ff6b6b, 0) : color.new(color.gray, 0)
+    table.cell(box, 0, 6, verdict, text_color = color.black, bgcolor = vcol, text_size = size.normal)
+    table.merge_cells(box, 0, 6, 2, 6)
+    table.cell(box, 0, 7, "Rules from your trades: 13 trades, 85% won. Small sample.", text_color = color.new(color.gray, 0), text_size = size.tiny)
+    table.merge_cells(box, 0, 7, 2, 7)

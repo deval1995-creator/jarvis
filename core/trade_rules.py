@@ -65,6 +65,7 @@ DEFAULTS = {
     "retry_s": 30.0,        # after a rejected order, wait this long before trying again
     "pt_fill_s": 15.0,      # a profit sale that hasn't shown as filled after this long has failed
     "entry_stop_pct": 0.15, # the entry ticket's default stop: 15% below the ask
+    "entry_merging_brokers": ["paper"],  # brokers that keep one bracket per POSITION (TradingView Paper): no split entries
     "entry_fill_s": 5.0,    # entry orders not filled after this long are cancelled (split rules)
 }
 

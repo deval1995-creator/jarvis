@@ -164,6 +164,9 @@ class TicketDesk:
         b = (snap.get("broker_id") or "").lower()
         if not b or not any(a.lower() in b for a in self.cfg["brokers"]):
             return f"Entries only go through {', '.join(self.cfg['brokers'])}, not {snap.get('broker')}."
+        if any(m.lower() in b for m in self.cfg.get("entry_merging_brokers") or []):
+            return (f"{snap.get('broker') or 'This broker'} keeps one bracket for the whole position, so the split entry "
+                    "can't work there. Use IBKR.")
         d = datetime.fromtimestamp(now, ET)
         x = exit_dt(self.cfg, now)
         if not is_market_day(d.date()) or x is None:

@@ -163,6 +163,12 @@ pinned on top in the bottom-right corner of the screen TradingView is on. It sho
 call and put bid/ask, the ticket, and once you're in, the position, P/L, stop and the next rule step.
 Both use `core/static/ticket.js` and the same endpoints and checks.
 
+The ticket needs a broker with **order-level brackets** (IBKR). TradingView Paper keeps one bracket per
+*position*: each new order's bracket replaces the last and covers the whole position, so the per-contract targets
+can't exist there. The ticket refuses Paper (`entry_merging_brokers` in `trade_rules.json`, default `["paper"]`),
+and Node refuses it again. When a broker accepts an order without returning its id, Node finds it in the order list,
+matched to its leg by the take-profit it carries.
+
 What Jarvis does:
 
 - It sends **one bracket order per contract**, all together. The roles are `pt1`, `pt2` and `runner`

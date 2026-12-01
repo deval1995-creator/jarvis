@@ -210,7 +210,8 @@ def test_confirm_refuses_when_the_ask_moved_more_than_5_percent():
 
 
 def test_paper_test_symbol_only_on_paper():
-    cfg = {**CFG, "entry_test_symbol": "COINBASE:SOLUSD"}
+    # the test-symbol logic itself (Paper is refused by default since 1 Dec 2026: it merges brackets)
+    cfg = {**CFG, "entry_test_symbol": "COINBASE:SOLUSD", "entry_merging_brokers": []}
     quotes = {"NASDAQ:QQQ": {"last": 656.4}, "COINBASE:SOLUSD": {"bid": 199.0, "ask": 200.0, "last": 199.5},
               CALL: {"bid": 2.60, "ask": 2.64, "last": 2.62}}
     d = TicketDesk(cfg)
@@ -333,3 +334,10 @@ def test_ticket_page_is_served_with_the_token(tmp_path):
         assert r.status_code == 200 and '"tk"' in r.text and "__JARVIS_TOKEN__" not in r.text
         assert c.get("/static/ticket.js").status_code == 200
     conn.close()
+
+
+def test_paper_is_refused_it_merges_brackets():
+    """TradingView Paper keeps one bracket per position (seen 1 Dec 2026): the ticket refuses it, before any order."""
+    t = TicketDesk(CFG).preview("call", 2, 15, snap(broker_id="paper"), NOW)
+    assert "error" in t and "one bracket for the whole position" in t["error"]
+    assert "error" not in TicketDesk(CFG).preview("call", 2, 15, snap(broker_id="ibkr"), NOW)

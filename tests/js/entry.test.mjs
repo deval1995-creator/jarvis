@@ -78,6 +78,25 @@ const tests = {
     assert.ok(!('takeProfit' in b.placed[2]), 'the runner has no take-profit');
   },
 
+  async enter_refuses_tradingview_paper() {
+    const b = fakeBroker({ id: 'Paper' });
+    const r = plain(await exec(page(b), enter()));
+    assert.equal(r.ok, false); assert.match(r.error, /merges brackets/); assert.equal(b.placed.length, 0);
+  },
+
+  async enter_finds_ids_the_broker_did_not_return() {
+    // placeOrder succeeds but returns nothing (as TradingView Paper did on 1 Dec 2026); the orders show up in the list
+    const b = fakeBroker({ orders: [{ id: 'old', symbol: SYM, side: 1, type: 2, qty: 1, status: 2 }] });
+    b.placeOrder = async (pre) => {
+      b.placed.push(pre);
+      b.orders_ = [...b.orders_, { id: 'x' + b.placed.length, symbol: SYM, side: 1, type: 2, qty: 1, status: 2,
+                                   takeProfit: pre.takeProfit, stopLoss: pre.stopLoss }];
+      return undefined;
+    };
+    const r = plain(await exec(page(b), enter()));
+    assert.deepEqual(r, { ok: true, ids: ['x1', 'x2', 'x3'], errors: [null, null, null] });  // matched by take-profit
+  },
+
   async enter_reports_each_leg_rejected_separately() {
     const b = fakeBroker();
     let n = 0;
@@ -201,8 +220,8 @@ const tests = {
   async test_symbol_only_on_paper() {
     const sol = 'COINBASE:SOLUSD';
     const paper = fakeBroker({ id: 'Paper' });
-    const r1 = plain(await exec(page(paper), enter({ symbol: sol, test_symbol: sol })));
-    assert.equal(r1.ok, true); assert.equal(paper.placed.length, 3);
+    const r1 = plain(await exec(page(paper), enter({ symbol: sol, test_symbol: sol })));  // Paper merges brackets: refused
+    assert.equal(r1.ok, false); assert.match(r1.error, /merges brackets/); assert.equal(paper.placed.length, 0);
     const ibkr = fakeBroker({ id: 'IBKR' });
     const r2 = await exec(page(ibkr), enter({ symbol: sol, test_symbol: sol }));
     assert.equal(r2.ok, false); assert.equal(ibkr.placed.length, 0);

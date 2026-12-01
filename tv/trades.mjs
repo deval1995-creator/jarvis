@@ -153,6 +153,9 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
     const opt = /^OPRA:QQQ(\\d{6})[CP]\\d+(\\.\\d+)?$/.exec(String(cmd.symbol));
     if (!opt && !(test !== null && cmd.symbol === test)) return { ok: false, error: 'entries are for QQQ options only, not ' + cmd.symbol };
     if (cmd.side !== 1) return { ok: false, error: 'entries are long only' };
+    // TradingView Paper keeps ONE bracket per position (each new order's bracket replaces the last and covers the
+    // whole position), so one-bracket-per-contract entries can't work there (seen live, 1 Dec 2026)
+    if (id.includes('paper')) return { ok: false, error: 'TradingView Paper merges brackets into one per position, so split entries need IBKR' };
     // today's expiry only (the paper test symbol has none), never before 09:30 and never at or after 15:30 New York time
     // or the earlier exit time Python sends on an early-close day
     const now = Date.now();
@@ -173,6 +176,7 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
     const family = (s) => /^OPRA:QQQ/.test(String(s)) || (test !== null && s === test);
     if (positions.some((p) => family(p.symbol) && p.qty)) return { ok: false, error: 'already in a QQQ option position' };
     if (orders.some((o) => family(o.symbol) && o.side === 1 && (o.status === 6 || o.status === 4))) return { ok: false, error: 'a QQQ option buy is already working' };
+    const before = new Set(orders.map((o) => String(o.id)));
     const results = await Promise.all(legs.map(async (l) => {
       const pre = { symbol: cmd.symbol, side: 1, qty: 1, type: 2, duration: { type: 'DAY' }, stopLoss: l.stop };
       if (l.tp !== null) pre.takeProfit = l.tp;
@@ -183,6 +187,19 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
         return { id: oid ? String(oid) : null, error: null };
       } catch (e) { return { id: null, error: String((e && e.message) || e).slice(0, 200) }; }
     }));
+    // the broker accepted an order but didn't return its id: find it in the order list (a new market BUY on this
+    // symbol), matched to its leg by the take-profit it carries (none for the runner)
+    for (let k = 0; k < 30 && results.some((x) => !x.id && !x.error); k++) {
+      await new Promise((res) => setTimeout(res, 100));
+      const fresh = (await b.orders()).filter((o) => !before.has(String(o.id)) && o.symbol === cmd.symbol && o.side === 1 && o.type === 2);
+      const taken = new Set(results.map((x) => x.id).filter(Boolean));
+      legs.forEach((l, n) => {
+        if (results[n].id || results[n].error) return;
+        const m = fresh.find((o) => !taken.has(String(o.id)) &&
+          (l.tp === null ? !(Number(o.takeProfit) > 0) : Math.abs(Number(o.takeProfit) - l.tp) < 0.005));
+        if (m) { results[n].id = String(m.id); taken.add(String(m.id)); }
+      });
+    }
     const errors = results.map((x) => x.error);
     return { ok: errors.some((e) => e === null), ids: results.map((x) => x.id), errors };
   }

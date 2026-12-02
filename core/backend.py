@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -169,6 +170,9 @@ def session_options(
     return options
 
 
+REOPEN_S = 300.0  # at most one fresh session per 5 min for connectors that never loaded
+
+
 class SDKBackend:
     def __init__(
         self,
@@ -190,6 +194,8 @@ class SDKBackend:
         self._client: ClaudeSDKClient | None = None
         self._connect_lock = asyncio.Lock()
         self.connector_status: dict[str, str] | None = None
+        self._now = time.monotonic
+        self._reopened_at: float | None = None  # when a fresh session was last started for missing connectors
 
     def _options(self, resume: str | None) -> ClaudeAgentOptions:
         return session_options(
@@ -252,17 +258,38 @@ class SDKBackend:
         from core import connectors as conn_policy
 
         async with self._connect_lock:
-            if self._client is not None:
+            if self._client is None:
+                return self.connector_status
+            self.connector_status = await conn_policy.ensure_connected(self._client)
+            gone = conn_policy.missing(self.connector_status)
+            now = self._now()
+            if gone and (self._reopened_at is None or now - self._reopened_at >= REOPEN_S):
+                # Never loaded in this session: only a fresh one reads the connector list again.
+                # It resumes the same conversation (self._resume is the live session id).
+                self._reopened_at = now
+                log.warning("connectors %s never loaded in this session; starting a fresh session", gone)
+                old, self._client = self._client, None
+                try:
+                    await old.disconnect()
+                except Exception:
+                    log.debug("disconnect failed", exc_info=True)
+                self._client = await self._connect()
                 self.connector_status = await conn_policy.ensure_connected(self._client)
+                still = conn_policy.missing(self.connector_status)
+                if still:
+                    log.warning("connectors still missing in the fresh session: %s (next try in %.0f s)", still, REOPEN_S)
+                else:
+                    log.info("connectors back after a fresh session")
         return self.connector_status
 
     async def turn(self, text: str) -> AsyncIterator[TurnEvent]:
-        client = await self._ensure_client()
+        await self._ensure_client()
         if self._connectors:
             try:  # every message starts with Gmail, Calendar and IBKR present
                 await self.check_connectors()
             except Exception:
                 log.exception("connector check failed; continuing with what's loaded")
+        client = await self._ensure_client()  # the check may have started a fresh session
         streamed = False  # any text streamed this turn
         need_break = False  # text resumes after a tool call: start a new paragraph
         saw_events = False

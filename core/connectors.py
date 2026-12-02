@@ -160,6 +160,14 @@ async def select_servers(client) -> dict[str, str]:
     return {s["name"]: s.get("status") for s in (await client.get_mcp_status()).get("mcpServers", [])}
 
 
+def missing(status: dict[str, str]) -> list[str]:
+    """Connectors Jarvis uses that this session never loaded (absent from its list, not just failed).
+
+    Reconnecting can't help: a session reads the account's connector list once, when it starts, so if
+    that failed (a network blip, 1 Dec 2026 13:03) only a fresh session brings them back."""
+    return sorted(n for n in ALLOWED_SERVERS if n not in status)
+
+
 # Statuses Jarvis can repair by itself; "needs-auth" needs Deval to sign in again.
 REPAIRABLE = {"disabled", "failed", "disconnected", "error"}
 

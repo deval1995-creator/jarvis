@@ -216,3 +216,93 @@ def test_web_reads_mark_the_conversation():
     assert connectors.reads_outside_content("WebSearch") and connectors.reads_outside_content("WebFetch")
     o = session_options(connectors=False)
     assert "WebSearch" in o.allowed_tools and "Bash" not in o.tools
+
+
+# ----- connectors that never loaded: only a fresh session brings them back -----
+
+def test_missing_lists_only_connectors_absent_from_the_session():
+    status = {"claude.ai Gmail": "connected", "claude.ai Google Calendar": "needs-auth", "memory": "connected"}
+    assert connectors.missing(status) == ["claude.ai Interactive Brokers (IBKR)"]
+    assert connectors.missing({n: "connected" for n in connectors.ALLOWED_SERVERS}) == []
+
+
+class _Live:
+    """A live session client: lists the given servers, records disconnects."""
+
+    def __init__(self, servers):
+        self.servers = dict(servers)
+        self.disconnected = False
+
+    async def get_mcp_status(self):
+        return {"mcpServers": [{"name": n, "status": s} for n, s in self.servers.items()]}
+
+    async def toggle_mcp_server(self, name, enabled):
+        pass
+
+    async def reconnect_mcp_server(self, name):
+        pass
+
+    async def disconnect(self):
+        self.disconnected = True
+
+
+def _backend_with(first, then, now):
+    from core import backend as backend_mod
+
+    b = backend_mod.SDKBackend(resume="sess-1", connectors=True)
+    b._client = first
+    opened = []
+
+    async def fake_connect():
+        opened.append(b._resume)  # the fresh session resumes the same conversation
+        return then
+
+    b._connect = fake_connect
+    clock = {"t": now}
+    b._now = lambda: clock["t"]
+    return b, opened, clock
+
+
+def test_never_loaded_connectors_start_a_fresh_session(monkeypatch):
+    from core import backend as backend_mod
+    monkeypatch.setattr(connectors, "ensure_connected", lambda c, settle=15.0: c.get_mcp_status_dict())
+    broken = _Live({"memory": "connected"})  # the 1 Dec 13:03 case: no claude.ai connectors at all
+    healthy = _Live({n: "connected" for n in connectors.ALLOWED_SERVERS})
+    for c in (broken, healthy):
+        c.get_mcp_status_dict = (lambda c=c: _status(c))
+    b, opened, _ = _backend_with(broken, healthy, 1000.0)
+    status = asyncio.run(b.check_connectors())
+    assert opened == ["sess-1"] and broken.disconnected and b._client is healthy
+    assert all(status[n] == "connected" for n in connectors.ALLOWED_SERVERS)
+
+
+def test_fresh_session_at_most_every_few_minutes(monkeypatch):
+    from core import backend as backend_mod
+    monkeypatch.setattr(connectors, "ensure_connected", lambda c, settle=15.0: c.get_mcp_status_dict())
+    still_broken = [_Live({"memory": "connected"}) for _ in range(3)]
+    for c in still_broken:
+        c.get_mcp_status_dict = (lambda c=c: _status(c))
+    b, opened, clock = _backend_with(still_broken[0], still_broken[1], 1000.0)
+    asyncio.run(b.check_connectors())
+    assert len(opened) == 1
+    clock["t"] += 60  # a minute later, still missing: no new session yet
+    asyncio.run(b.check_connectors())
+    assert len(opened) == 1
+    clock["t"] += backend_mod.REOPEN_S
+    asyncio.run(b.check_connectors())
+    assert len(opened) == 2
+
+
+def test_needs_auth_is_not_fixed_by_a_fresh_session(monkeypatch):
+    from core import backend as backend_mod
+    monkeypatch.setattr(connectors, "ensure_connected", lambda c, settle=15.0: c.get_mcp_status_dict())
+    live = _Live({"claude.ai Gmail": "needs-auth", "claude.ai Google Calendar": "connected",
+                  "claude.ai Interactive Brokers (IBKR)": "connected"})
+    live.get_mcp_status_dict = lambda: _status(live)
+    b, opened, _ = _backend_with(live, None, 1000.0)
+    asyncio.run(b.check_connectors())
+    assert opened == [] and not live.disconnected  # he has to sign in again; a new session won't help
+
+
+async def _status(c):
+    return {n: s for n, s in c.servers.items()}

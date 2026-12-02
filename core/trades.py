@@ -379,6 +379,17 @@ class TradeWatcher:
     async def _ibkr_send(self, acts: list[dict]) -> None:
         for a in acts:
             log.info("ibkr: %s", a)
+            if a["act"] == "need_orders":  # his position went up: read all open orders, then protect (or not)
+                try:
+                    snap = await self.link.snapshot()
+                except Exception:
+                    log.exception("ibkr: couldn't read the open orders")
+                    continue
+                more, events = self._rules_call(lambda s: self.ibkr.protect_position(a["con_id"], s, time.time()), snap)
+                await self._ibkr_send(more)
+                for e in events:
+                    await self._say(e)
+                continue
             try:
                 await self.link.execute(a)
             except Exception as e:

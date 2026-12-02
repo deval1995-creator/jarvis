@@ -34,6 +34,10 @@ class FakeIB:
         self.placed, self.cancelled, self.trades = [], [], []
         self.next_id = 10
         self.connected_with = None
+        self.auto_open = None
+
+    def reqAutoOpenOrders(self, on):
+        self.auto_open = on
 
     async def connectAsync(self, host, port, clientId, timeout=4, **kw):
         self.connected_with = (host, port, clientId)
@@ -215,3 +219,11 @@ def test_tv_symbol():
     link, _ = link_with(FakeIB())
     assert link.tv_symbol({"con_id": 1, "expiry": "20261201", "right": "C", "strike": 664.0}) == "OPRA:QQQ261201C664.0"
     assert link.tv_symbol({"con_id": 1, "expiry": "20261201", "right": "P", "strike": 664.5}) == "OPRA:QQQ261201P664.5"
+
+
+
+def test_client_0_binds_his_tws_orders():
+    fake = FakeIB()
+    link, _ = link_with(fake, client_id=0)
+    asyncio.run(link.connect_once())
+    assert fake.connected_with[2] == 0 and fake.auto_open is True

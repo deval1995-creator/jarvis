@@ -91,6 +91,8 @@ class IbkrLink:
         ib.positionEvent += self._on_position
         ib.errorEvent += self._on_error
         ib.disconnectedEvent += self._on_disconnected
+        if c["client_id"] == 0:
+            ib.reqAutoOpenOrders(True)  # client 0 also gets his orders and fills from TWS itself, the moment they happen
         self.ib = ib
         log.info("ibkr: connected to %s:%s (account ok: %s %s)", c["host"], c["port"], ok, why)
         self._set("up", ok, why)

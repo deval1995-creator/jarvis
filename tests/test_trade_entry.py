@@ -387,3 +387,17 @@ def test_hud_still_shows_the_ibkr_managed_position():
     pos = {"id": "p", "symbol": CALL, "name": CALL, "qty": 3, "side": "long", "avg": 2.64, "pl": 0, "last": 2.64}
     asyncio.run(w.handle(snap([pos])))
     assert [p["symbol"] for p in w.status()["positions"]] == [CALL]  # only the RuleBook is kept off it
+
+
+
+def test_watcher_reads_all_orders_then_protects_a_position():
+    link = FakeLink()
+    w, _ = watcher(link=link)
+    snaps = []
+
+    async def snapshot():
+        snaps.append(1)
+        return {"orders": [], "positions": [{"kind": "position", "contract": OPT, "qty": 3, "avg_cost": 2.64}], "execs": []}
+    link.snapshot = snapshot
+    asyncio.run(w.ibkr_step({"kind": "position", "contract": OPT, "qty": 3, "avg_cost": 2.64}, now=NOW))
+    assert snaps and len([a for a in link.done if a["act"] == "place"]) == 5

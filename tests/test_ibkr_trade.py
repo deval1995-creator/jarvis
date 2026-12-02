@@ -580,3 +580,97 @@ def test_pt1_announcement_says_the_stops_actually_left():
         t.trade["exits"][r]["price"] = 3.00  # already above break-even: they stay
     _, evs = t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
     assert any("PT1 sold 1 at 2.91" in e["text"] and "3.00" in e["text"] and "2.67" not in e["text"] for e in evs)
+
+
+
+# ---------- 2 Dec paper: his TWS / TradingView buys only show as a position change in Jarvis's API session ----------
+
+def pos(qty, avg, con=CON):
+    return {"kind": "position", "contract": con, "qty": qty, "avg_cost": avg}
+
+
+def his_stop(price=0.40, qty=3):
+    return order(0, "SELL", "STP", qty, "PreSubmitted", price=price, perm_id=8001)
+
+
+def test_position_increase_asks_for_all_open_orders():
+    t = trader()
+    acts, _ = t.on_event(pos(3, 0.5367), NOW)
+    assert [(a["act"], a["con_id"]) for a in acts] == [("need_orders", 111)]
+
+
+def test_position_protected_from_ibkr_average_cost():
+    t = trader()
+    t.on_event(pos(3, 0.5367), NOW)
+    acts, evs = t.protect_position(111, snapshot([], [pos(3, 0.5367)]), NOW + 0.2)
+    assert [a["role"] for a in places(acts)] == ["PT1", "stopA", "PT2", "stopB", "runner"]
+    assert {a["role"]: a["price"] for a in places(acts)}["runner"] == 0.46  # 0.54 x 0.85, rounded up
+    assert any("protected your 3 at 0.54" in e["text"] for e in evs)
+
+
+def test_position_with_his_own_stop_is_left_to_him():
+    t = trader()
+    t.on_event(pos(3, 0.53), NOW)
+    acts, _ = t.protect_position(111, snapshot([his_stop()], [pos(3, 0.53)]), NOW + 0.2)
+    assert places(acts) == [] and not t.active()
+
+
+def test_position_waits_while_his_buy_is_still_filling():
+    t = trader()
+    t.on_event(pos(1, 0.53), NOW)
+    working = order(0, "BUY", "MKT", 3, "Submitted", filled=1, remaining=2, perm_id=8002)
+    acts, _ = t.protect_position(111, snapshot([working], [pos(1, 0.53)]), NOW + 0.1)
+    assert places(acts) == []
+    acts, _ = t.on_event(pos(3, 0.53), NOW + 0.3)
+    assert [a["act"] for a in acts] == ["need_orders"]
+    acts, _ = t.protect_position(111, snapshot([], [pos(3, 0.53)]), NOW + 0.4)
+    assert len(places(acts)) == 5
+
+
+def test_fill_seen_first_then_position_does_nothing_more():
+    t = trader()
+    t.on_event(ex("BOT", 3, 0.53, 900), NOW)            # client 0: his TWS fill arrives first
+    acts, _ = t.on_event(pos(3, 0.53), NOW + 0.05)
+    assert acts == []
+    acts, _ = t.protect_position(111, snapshot([], [pos(3, 0.53)]), NOW + 0.1)  # a check already in flight
+    assert places(acts) == []
+
+
+def test_ticket_buy_position_is_not_his_buy():
+    t = trader()
+    acts, _ = t.enter({"contract": dict(CON, con_id=None), "qty": 3, "stop_pct": 0.15, "req": "r1"}, NOW)
+    t.on_event({"kind": "placed", "key": acts[0]["key"], "order_id": 50, "con_id": 111}, NOW)
+    acts, _ = t.on_event(pos(3, 2.64), NOW + 0.1)
+    assert acts == []
+
+
+def test_position_decrease_never_asks():
+    t = trader()
+    t.on_event(pos(3, 0.53), NOW)
+    t.protect_position(111, snapshot([], [pos(3, 0.53)]), NOW)
+    acts, _ = t.on_event(pos(2, 0.53), NOW + 5)
+    assert [a for a in acts if a["act"] == "need_orders"] == []
+
+
+def test_position_only_todays_expiry_and_up_to_3():
+    t = trader()
+    assert t.on_event(pos(3, 0.5, con=dict(CON, con_id=222, expiry="20261130")), NOW)[0] == []
+    assert t.on_event(pos(4, 0.5, con=dict(CON, con_id=333)), NOW)[0] == []
+
+
+def test_his_fills_cross_checked_with_ibkr_average_cost():
+    """2 Dec 15:38: an earlier, closed position's fill got counted: avg 1.17 against IBKR's 0.53."""
+    t = trader()
+    t.on_event(pos(3, 0.5367), NOW)
+    t.his[111] = [(3, 1.81, 1, "old"), ]  # stale: from a position already closed
+    acts, evs = t.on_event(ex("BOT", 3, 0.53, 900), NOW + 0.1)
+    assert {a["role"]: a["price"] for a in places(acts)}["runner"] == 0.46
+    assert any(e["level"] == "warn" and "IBKR" in e["text"] for e in evs)
+
+
+def test_never_a_starting_stop_at_or_above_the_bid():
+    t = trader()
+    t.on_event({"kind": "quote", "con_id": 111, "bid": 0.40, "ask": 0.41}, NOW)  # the market is at 0.40
+    t.on_event(pos(3, 0.53), NOW)
+    acts, evs = t.protect_position(111, snapshot([], [pos(3, 0.53)]), NOW + 0.1)  # stop 0.46 > bid 0.40
+    assert stops_sent(acts) == [] and any(e["level"] == "warn" and "above the market" in e["text"] for e in evs)

@@ -49,6 +49,8 @@ class IbkrTrader:
         self.trade: dict | None = None
         self.orders: dict[str, dict] = {}       # every order IBKR told us about (his and Jarvis's), by _okey
         self.positions: dict[int, float] = {}   # con_id -> qty held
+        self.pos_avg: dict[int, float] = {}     # con_id -> IBKR's average cost (per share)
+        self.bids: dict[int, float] = {}        # con_id -> the last bid seen (IBKR or TradingView)
         self.his: dict[int, list] = {}          # con_id -> his BUY fills [(qty, price)] since flat
         self.seen: set[str] = set()             # exec ids already counted
         self._seq = itertools.count(1)
@@ -112,13 +114,16 @@ class IbkrTrader:
             return self._on_order(ev, now)
         if k == "position":
             cid = ev["contract"]["con_id"]
+            prev = self.positions.get(cid, 0.0)
             self.positions[cid] = ev["qty"]
+            if ev.get("avg_cost"):
+                self.pos_avg[cid] = ev["avg_cost"]
             if ev["qty"] <= 0:
                 self.his.pop(cid, None)
             t = self.trade
             if t and t["phase"] == "managing" and t["contract"].get("con_id") == cid and ev["qty"] < t["held"] - 1e-9:
                 t["pos_drop"] = {"qty": ev["qty"], "at": now}  # a sale; its execution should follow (C3)
-            return [], []
+            return self._position_up(ev, prev, now)
         if k == "exec":
             t = self.trade
             if ev["exec_id"] in self.seen or (t and ev["exec_id"] in t.get("execs", [])):
@@ -132,6 +137,8 @@ class IbkrTrader:
         if k == "error":
             return self._on_error(ev, now)
         if k == "quote":
+            if ev.get("bid"):
+                self.bids[ev["con_id"]] = ev["bid"]
             return self.on_bid(ev["con_id"], ev["bid"], now)
         return [], []
 
@@ -146,6 +153,44 @@ class IbkrTrader:
         if t["trail"] is None and eligible and trail_switch_due(t["avg"], t["high"], self.cfg):
             return self._start_trail()
         return [], []
+
+    def _position_up(self, ev: dict, prev: float, now: float):
+        """His position in today's QQQ option went up and Jarvis isn't managing it: a buy of his, from TWS or
+        TradingView (their fills don't reach Jarvis's API session; positions do). Ask for ALL open orders first, to
+        see whether he attached his own stop (then it's his)."""
+        c, q = ev["contract"], ev["qty"]
+        if not self.ib["auto_protect"] or q <= prev or not 0 < q <= 3 or not self._qqq_today(c, now):
+            return [], []
+        if self.trade:  # the ticket's own buy, a trade already protected, or another trade under way
+            return [], []
+        return [{"act": "need_orders", "key": f"need-{c['con_id']}-{next(self._seq)}", "con_id": c["con_id"]}], []
+
+    def protect_position(self, con_id: int, snap: dict, now: float) -> tuple[list[dict], list[dict]]:
+        """With IBKR's list of all open orders and positions: protect his position at IBKR's average cost, unless he
+        has his own sell order on it, his buy is still filling, or Jarvis already protected it (from his fill)."""
+        for o in snap.get("orders", []):
+            self.orders[self._okey(o)] = o
+        pos = next((p for p in snap.get("positions", []) if p["contract"]["con_id"] == con_id), None)
+        if self.trade or not pos or pos["qty"] <= 0:
+            return [], []
+        self.positions[con_id], self.pos_avg[con_id] = pos["qty"], pos["avg_cost"]
+        live = [o for o in snap.get("orders", []) if o["con_id"] == con_id and o["status"] in LIVE]
+        remaining = sum(o["remaining"] for o in live if o["action"] == "BUY" and o.get("ref") != "jarvis")
+        sells = [{"ref": o.get("ref") or "", "type": o["type"], "qty": o["remaining"]} for o in live if o["action"] == "SELL"]
+        avg = round(pos["avg_cost"] + 1e-9, 2)
+        verdict, info = protect_decision(pos["qty"], remaining, sells, [(pos["qty"], avg)])
+        log.info("ibkr: his position %s x%g -> %s %s", name_of(pos["contract"]), pos["qty"], verdict, info)
+        if verdict != "protect":
+            return [], []
+        self.trade = self._new_manual(pos["contract"], now, [(pos["qty"], avg)], [])
+        self.his.pop(con_id, None)
+        return self._protect(now, avg=info["avg"], n=info["n"])
+
+    def _new_manual(self, c: dict, now: float, fills: list, execs: list) -> dict:
+        return {"id": f"m{int(now)}", "source": "manual", "req": None, "contract": dict(c), "phase": "entering",
+                "buy": None, "stop_pct": self.cfg["entry_stop_pct"], "fills": list(fills), "n": 0, "avg": None,
+                "held": 0.0, "exits": {}, "high": 0.0, "sold": [], "be": False, "trail": None, "time_exit": None,
+                "execs": list(execs)}
 
     def tick(self, now: float) -> tuple[list[dict], list[dict]]:
         t = self.trade
@@ -529,7 +574,7 @@ class IbkrTrader:
         mine = self.his.setdefault(cid, [])
         mine.append((ev["qty"], ev["price"], ev.get("perm_id") or ev["order_id"], ev["exec_id"]))
         fills = [(q, p) for q, p, _, _ in mine]
-        held = max(self.positions.get(cid, 0.0), sum(q for q, _ in fills))
+        held = self.positions.get(cid) or sum(q for q, _ in fills)  # IBKR's position when known
         # what his BUY orders still have to fill, counted from their executions (the order's own status can lag
         # them by a few ms); an order IBKR never showed us counts as done
         remaining = sum(max(0.0, o["qty"] - sum(q for q, _, i, _ in mine if i == (o.get("perm_id") or o["order_id"])))
@@ -544,13 +589,16 @@ class IbkrTrader:
                               "yours to protect.", "warn")]
         if verdict != "protect":
             return [], []
-        tag = f"m{int(now)}"
-        self.trade = {"id": tag, "source": "manual", "req": None, "contract": dict(c), "phase": "entering",
-                      "buy": None, "stop_pct": self.cfg["entry_stop_pct"], "fills": list(fills), "n": 0, "avg": None,
-                      "held": 0.0, "exits": {}, "high": 0.0, "sold": [], "be": False, "trail": None, "time_exit": None,
-                      "execs": [x for _, _, _, x in mine]}
+        avg, note = info["avg"], []
+        ibkr_avg = self.pos_avg.get(cid)
+        if ibkr_avg and abs(avg - ibkr_avg) > 0.05 * ibkr_avg:  # 2 Dec 15:38: a closed position's fill got counted
+            note = [event("Entry price", f"Sir, the fills I counted average {avg:.2f} but IBKR says {ibkr_avg:.2f}; "
+                          "I'm using IBKR's.", "warn")]
+            avg = round(ibkr_avg + 1e-9, 2)
+        self.trade = self._new_manual(c, now, fills, [x for _, _, _, x in mine])
         self.his.pop(cid, None)
-        return self._protect(now, avg=info["avg"], n=info["n"])
+        acts, evs = self._protect(now, avg=avg, n=info["n"])
+        return acts, note + evs
 
     def _protect(self, now: float, avg: float | None = None, n: int | None = None):
         """Place the exits for what was bought."""
@@ -558,9 +606,18 @@ class IbkrTrader:
         q = sum(x for x, _ in t["fills"])
         n = int(n if n is not None else q)
         avg = avg if avg is not None else round(sum(x * p for x, p in t["fills"]) / q + 1e-9, 2)
+        orders = exit_orders(n, avg, t["stop_pct"], self.cfg, t["id"])
+        bid = self.bids.get(t["contract"].get("con_id"))
+        stop0 = next(o["price"] for o in orders if o["role"] == "runner")
+        if bid and stop0 >= bid:  # a sell stop at or above the bid sells at once (2 Dec 15:38): something is off
+            self.trade = None
+            self._save()
+            return [], [event("Not protected", f"Sir, the stop I'd place ({stop0:.2f}) is above the market (bid "
+                              f"{bid:.2f}), so something's off with the entry price ({avg:.2f}). I haven't protected your "
+                              f"{n} {name_of(t['contract'])}; please check it.", "warn")]
         t.update(n=n, avg=avg, held=float(n), phase="managing")
         acts = []
-        for o in exit_orders(n, avg, t["stop_pct"], self.cfg, t["id"]):
+        for o in orders:
             acts.append(self._exit_action(o))
         stop = next(o["price"] for o in acts if o["role"] == "runner")
         pts = [f"PT{i} {o['price']:.2f}" for i, o in ((1, self._x("PT1")), (2, self._x("PT2"))) if o]

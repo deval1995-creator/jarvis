@@ -122,6 +122,15 @@ automatically, no click:
 - **Caveat for Deval:** once Jarvis's sells are working, IBKR rejects any further buy on that contract ("both sides"
   rule), so he should buy all his contracts in one order. If he adds later anyway and IBKR rejects it, Jarvis says why.
 - Setting: `"ibkr": {"auto_protect": true}`; off = Jarvis never adds exits to trades he enters himself.
+- **How his buy is seen (paper, 2 Dec):** an API client other than 0 never receives the fills of orders he types in TWS,
+  and his TradingView orders come from another username. What every client does receive is the account's **position
+  changes**. So: a rise in his position in today's QQQ option (1-3 contracts, no Jarvis trade) makes Jarvis read ALL
+  open orders (`need_orders`), then protect at IBKR's average cost unless he has his own sell order on it or his buy
+  is still filling. Jarvis also connects as **client 0** (`client_id: 0`, with auto-open-orders), so his TWS fills
+  arrive at once too; whichever comes first protects, never twice.
+- **Guards (2 Dec 15:38, a stale fill priced exits at 1.17 for a 0.53 buy and the stops sold at once):** the entry
+  price from counted fills is checked against IBKR's average cost (more than 5% apart: IBKR's is used, and Jarvis says
+  so); and a starting stop at or above the known bid is never placed: Jarvis says the entry price looks wrong instead.
 
 ### Management (`core/ibkr_trade.py`, new engine; replaces `core/split_rules.py`)
 

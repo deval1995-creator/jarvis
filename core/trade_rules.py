@@ -67,7 +67,7 @@ DEFAULTS = {
     "entry_stop_pct": 0.15, # the entry ticket's default stop: 15% below the ask
     # Ticket entries and auto-protect through the IBKR API (core/ibkr.py). Off unless the local file turns it on;
     # the account id lives only in the local file. live False = paper (DU...) accounts only.
-    "ibkr": {"enabled": False, "host": "127.0.0.1", "port": 4001, "client_id": 7, "account": None, "live": False,
+    "ibkr": {"enabled": False, "host": "127.0.0.1", "port": 4001, "client_id": 0, "account": None, "live": False,
              "auto_protect": True, "entry_fill_s": 5.0, "reconnect_s": 5.0, "trail_initial_ok": True},
 }
 

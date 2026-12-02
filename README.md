@@ -212,8 +212,9 @@ Setup (`%LOCALAPPDATA%\Jarvis\trade_rules.json`, never in the repo):
   the exits keep working at IBKR and Jarvis says so. Then set `"live": true`.
 - **Paper:** TWS logged in to the paper account, API port 7497, `"port": 7497` and the paper account id. After a
   TWS restart, accept the paper-trading disclaimer or the API won't connect.
-- Jarvis always connects with the same `client_id` (default 7): IBKR lets only the client that placed an order
-  change it.
+- Jarvis always connects with the same `client_id` (default 0): IBKR lets only the client that placed an order
+  change it, and client 0 also receives the orders and fills you type in TWS. Buys from TradingView (or anywhere)
+  are seen as a position change; Jarvis then reads all open orders before protecting.
 
 ## What each part does
 

@@ -358,13 +358,6 @@ def test_quotes_are_the_atm_pair():
                                                                   "bid": None, "ask": None}
 
 
-def test_quotes_show_the_paper_test_symbol_only_on_paper():
-    cfg = {**CFG, "entry_test_symbol": "COINBASE:SOLUSD"}
-    q = {"NASDAQ:QQQ": {"last": 656.4}, "COINBASE:SOLUSD": {"bid": 199.0, "ask": 200.0}}
-    assert TicketDesk(cfg).quotes(snap(broker_id="paper", quotes=q), NOW)[-1] ==         {"side": "test", "name": "COINBASE:SOLUSD", "bid": 199.0, "ask": 200.0}
-    assert all(x["side"] != "test" for x in TicketDesk(cfg).quotes(snap(quotes=q), NOW))
-
-
 def test_a_quote_change_is_broadcast():
     w, _ = watcher()
     seen = []
@@ -386,3 +379,11 @@ def test_ticket_page_is_served_with_the_token(tmp_path):
         assert r.status_code == 200 and '"tk"' in r.text and "__JARVIS_TOKEN__" not in r.text
         assert c.get("/static/ticket.js").status_code == 200
     conn.close()
+
+
+def test_hud_still_shows_the_ibkr_managed_position():
+    w, _ = watcher()
+    protected(w)
+    pos = {"id": "p", "symbol": CALL, "name": CALL, "qty": 3, "side": "long", "avg": 2.64, "pl": 0, "last": 2.64}
+    asyncio.run(w.handle(snap([pos])))
+    assert [p["symbol"] for p in w.status()["positions"]] == [CALL]  # only the RuleBook is kept off it

@@ -45,9 +45,9 @@ def atm_symbol(side: str, qqq_last: float, day: date) -> str:
     return f"OPRA:QQQ{day:%y%m%d}{'C' if side == 'call' else 'P'}{strike}.0"
 
 
-def is_family(symbol: str, test_symbol: str | None) -> bool:
-    """A QQQ option (any strike or expiry), or the paper test symbol."""
-    return str(symbol).startswith("OPRA:QQQ") or (test_symbol is not None and symbol == test_symbol)
+def is_family(symbol: str) -> bool:
+    """A QQQ option (any strike or expiry)."""
+    return str(symbol).startswith("OPRA:QQQ")
 
 
 class TicketDesk:
@@ -129,19 +129,16 @@ class TicketDesk:
         [] while QQQ's own price isn't known yet (watching [] still streams QQQ)."""
         if snap.get("status") != "ok":
             return None
-        test = self._test_symbol(snap)
         last = ((snap.get("quotes") or {}).get(QQQ) or {}).get("last")
         day = datetime.fromtimestamp(now, ET).date()
-        atm = [atm_symbol(s, last, day) for s in SIDES] if isinstance(last, (int, float)) and last > 0 else []
-        return atm + ([test] if test else [])
+        return [atm_symbol(s, last, day) for s in SIDES] if isinstance(last, (int, float)) and last > 0 else []
 
     def quotes(self, snap: dict, now: float) -> list[dict]:
-        """What the ticket shows quoted: today's ATM call and put (and the paper test symbol), bid and ask."""
+        """What the ticket shows quoted: today's ATM call and put, bid and ask."""
         out = []
-        test = self._test_symbol(snap)
         for sym in self.watch_symbols(snap, now) or []:
             q = (snap.get("quotes") or {}).get(sym) or {}
-            side = "test" if sym == test else contract(sym).get("right", "")
+            side = contract(sym).get("right", "")
             out.append({"side": side, "name": self._name(sym), "bid": q.get("bid"), "ask": q.get("ask")})
         return out
 
@@ -177,28 +174,19 @@ class TicketDesk:
             return "The market isn't open yet."
         if d >= x:
             return f"It's past the {x:%H:%M} exit; no new entries today."
-        test = self._test_symbol(snap)
-        if any(is_family(p.get("symbol"), test) and p.get("qty") for p in snap.get("positions") or []):
+        if any(is_family(p.get("symbol")) and p.get("qty") for p in snap.get("positions") or []):
             return "You already have a QQQ option position."
         if pending is not None:
             return "An entry is already working."
-        if any(is_family(o.get("symbol"), test) and o.get("side") == "buy" for o in snap.get("working") or []):
+        if any(is_family(o.get("symbol")) and o.get("side") == "buy" for o in snap.get("working") or []):
             return "A QQQ option buy is already working."
         return None
 
     def _symbol(self, side: str, snap: dict, now: float) -> tuple[str | None, str | None]:
-        test = self._test_symbol(snap)
-        if test:
-            return test, None
         last = ((snap.get("quotes") or {}).get(QQQ) or {}).get("last")
         if not isinstance(last, (int, float)) or last <= 0:
             return None, "No QQQ price yet. Try again in a moment."
         return atm_symbol(side, last, datetime.fromtimestamp(now, ET).date()), None
-
-    def _test_symbol(self, snap: dict) -> str | None:
-        """The paper test symbol: only ever on a paper broker."""
-        test = self.cfg.get("entry_test_symbol")
-        return test if test and "paper" in (snap.get("broker_id") or "").lower() else None
 
     @staticmethod
     def _ask(symbol: str, snap: dict) -> float | None:

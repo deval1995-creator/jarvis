@@ -146,67 +146,74 @@ Safety rules:
 Every threshold lives in `core/trade_rules.py` (`DEFAULTS`) and can be overridden in the same
 JSON file.
 
-### The HUD trade ticket (split-bracket entry)
+### The HUD trade ticket and auto-protect (IBKR API)
 
-Besides trades you enter yourself, Jarvis can place an entry for you from the HUD.
+Ticket entries, and your own QQQ option buys placed without any exits, are handled through **IBKR's own API**
+(`core/ibkr.py`), not TradingView. The trade manager is `core/ibkr_trade.py`. The design is
+`docs/superpowers/specs/2026-12-01-ibkr-api-entry-design.md`; every behaviour below was first proven on the IBKR
+paper account.
 
 What you do:
 
 1. Click **CALL** or **PUT**, pick **2** or **3** contracts, and set the stop % (default 15, from
-   `entry_stop_pct`). Jarvis keeps today's at-the-money QQQ call and put priced, so the card appears at once.
+   `entry_stop_pct`). Jarvis keeps today's at-the-money QQQ call and put priced (from TradingView), so the card
+   appears at once.
 2. Read the confirm card: the contract, the ask, the stop, PT1, PT2 and the risk.
 3. Click **Confirm** (or Cancel).
 
+Or buy 1-3 contracts yourself, **in one order, with no target or stop**: Jarvis protects them the moment the fill
+arrives (about half a second until IBKR has accepted the exits). If you attach your own stop or target, Jarvis leaves
+the trade to you (and today's "Shall I arm the rules?" flow).
+
 The same ticket also runs in a small window of its own (`/ticket`), so you can enter while watching
 the chart. The **Jarvis Ticket** shortcut (`scripts/open_ticket.py`) opens it as a Chrome app window,
-pinned on top in the bottom-right corner of the screen TradingView is on. It shows the at-the-money
-call and put bid/ask, the ticket, and once you're in, the position, P/L, stop and the next rule step.
-Both use `core/static/ticket.js` and the same endpoints and checks.
-
-The ticket needs a broker with **order-level brackets** (IBKR). TradingView Paper keeps one bracket per
-*position*: each new order's bracket replaces the last and covers the whole position, so the per-contract targets
-can't exist there. The ticket refuses Paper (`entry_merging_brokers` in `trade_rules.json`, default `["paper"]`),
-and Node refuses it again. When a broker accepts an order without returning its id, Node finds it in the order list,
-matched to its leg by the take-profit it carries.
+pinned on top in the bottom-right corner of the screen TradingView is on. It shows the IBKR connection,
+the at-the-money call and put bid/ask, the ticket, and once you're in, the trade's orders (PT1, PT2, stops,
+the trail as an estimate). Both use `core/static/ticket.js` and the same endpoints and checks.
 
 What Jarvis does:
 
-- It sends **one bracket order per contract**, all together. The roles are `pt1`, `pt2` and `runner`
-  (with 2 contracts: `pt1` and `runner`). Each contract has its own stop. `pt1` and `pt2` also carry
-  a take-profit.
-- **PT1 and PT2 rest at IBKR** as limit orders, so there is no profit-sale slippage, and they work
-  even if Jarvis is down.
-- When the buys fill, it **corrects every stop and target to the real average fill**. If fewer
-  contracts filled than you asked for, it re-plans for what filled.
-- **Before PT1**, if you drag one stop, Jarvis moves the other stops to the same price.
-- After PT1 it moves the stops to break-even (entry + 0.03). After PT2 it locks the runner at +10%.
-  The runner then trails, and anything left is closed at 15:30 ET. Jarvis does all of this.
-- The rules are armed automatically for these trades. Trades you enter yourself keep today's flow
-  above ("Shall I arm the rules?", software profit targets).
+- **One BUY at market** for all the contracts (never re-sent; an unclear answer is resolved from IBKR's
+  executions, never by buying again).
+- Right after the fill, **1-contract exits in linked groups**, priced from IBKR's fill price:
+  `A {PT1 +10% limit, stop}`, `B {PT2 +20% limit, stop}` (3 contracts), `C {runner stop}`. When a target fills,
+  IBKR cancels only that contract's stop. Exits attached to the BUY itself can't be used: IBKR forces them to the
+  BUY's full size.
+- **PT1 fills:** the other stops go to break-even (entry + 0.03). **PT2 fills** (or, with 2 contracts, the bid
+  reaches the trail start): the runner's stop is cancelled and an **IBKR 10% trailing stop** placed (IBKR won't
+  turn a stop into a trail). Until `trail_initial_ok` is proven on paper, the switch waits until the trail
+  would start at the +10% lock.
+- **15:30 ET** (30 min before an early close): cancel every exit, then sell what's left at market, once.
+- **Your changes:** sell part of it and Jarvis cancels exits so its stops never exceed what you hold (PT2's
+  group first); sell all of it and Jarvis cancels every leftover exit; move one of its orders and that order is
+  yours from then on; cancel a stop and Jarvis tells you a contract has no stop.
+- **Restart or reconnect:** the trade is saved and rebuilt from IBKR's orders, positions and executions; missing
+  stops are put back (never more than you hold).
 
-The rule change and its fences. Until now Jarvis only sold. Now it can buy, but only when all of
-these hold. Python checks all of them. Node checks them again before sending, except the confirm
-token, which only Python can see (Node never sees the HUD):
+The fences:
 
-- You clicked **Confirm** on the HUD within 10 s of the card appearing. The token is single-use.
-- The ask hasn't moved more than 5% since the card. If it moved less, the stop and targets are
-  priced again from the ask at Confirm, with the same percentages.
-- QQQ options, today's expiry, 2 or 3 contracts, long only.
-- Between 09:30 and the exit time.
-- No other QQQ option position and no working entry order.
-- The broker is on the allow-list.
+- Jarvis buys only on your **Confirm**, within 10 s of the card (single-use token), and only if the ask moved
+  at most 5% since the card. QQQ options, today's expiry, 2 or 3 contracts, long only, 09:30 to the exit time.
+- IBKR must be connected to **the configured account**, and that account must be a **paper (DU…) account unless
+  `live` is true**. No other QQQ option position or order at IBKR (or in TradingView) and no entry working.
+- Jarvis's stops on a contract never exceed the contracts held (IBKR would accept more), stops only move up,
+  and targets are never moved. It never changes or cancels an order that isn't its own (`orderRef "jarvis"`).
+- No Claude or MCP tool can reach any of it: there is only the HUD button and its API endpoint.
 
-No Claude or MCP tool can place an entry. There is only the HUD button and its API endpoint.
+Setup (`%LOCALAPPDATA%\Jarvis\trade_rules.json`, never in the repo):
 
-Known gaps:
+```json
+{"ibkr": {"enabled": true, "port": 4001, "account": "<your account id>", "live": false}}
+```
 
-- If TradingView's answer to an entry is lost **and** a market buy stays working for about 60 s,
-  those contracts are not matched to the trade. The normal arm offer applies instead.
-- If an entry's answer is lost and its take-profit or stop fills while Jarvis isn't watching, the
-  trade is retired, not adopted. The brackets keep working at IBKR.
-- Once you take over a split trade, Jarvis no longer does the 15:30 exit.
-- A bracket stop that only becomes visible after a forced adoption (more than 13 s after the entry)
-  is read as your own sell order, and Jarvis steps back. The contract keeps its bracket stop at IBKR.
+- **Live:** IB Gateway logged in with your **main** IBKR username (API port 4001, "Read-Only API" off, trusted
+  127.0.0.1). TradingView's IBKR connection uses a **second** username on the same account, so you keep seeing and
+  moving every order there. Logging the main username in anywhere else (TWS, the mobile app) disconnects Jarvis;
+  the exits keep working at IBKR and Jarvis says so. Then set `"live": true`.
+- **Paper:** TWS logged in to the paper account, API port 7497, `"port": 7497` and the paper account id. After a
+  TWS restart, accept the paper-trading disclaimer or the API won't connect.
+- Jarvis always connects with the same `client_id` (default 7): IBKR lets only the client that placed an order
+  change it.
 
 ## What each part does
 
@@ -239,8 +246,10 @@ Known gaps:
 | `tradingview.py` | The single way Jarvis drives the TradingView chart, through `tv/bridge.mjs`, under a lock. It only removes drawings it made. |
 | `trades.py` | Trade watcher: runs `tv/trades.mjs` and turns its readings into the Position panel and entry/exit announcements. It routes snapshots and order results to the trade rules. |
 | `trade_rules.py` | The exit rules described above. The plan is saved in the settings table, so a restart picks up where it left off. |
-| `trade_entry.py` | The HUD trade ticket: prices today's ATM call and put, issues a single-use 10 s confirm token, checks the entry fences and sends the entry through `tv/trades.mjs`. The only place Jarvis buys. |
-| `split_rules.py` | Manages a split-bracket trade after entry: corrects stops and targets to the real fill, syncs stops before PT1, then break-even, lock, trail and the 15:30 exit. |
+| `trade_entry.py` | The HUD trade ticket: prices today's ATM call and put, issues a single-use 10 s confirm token, checks the entry fences and returns the IBKR entry. |
+| `ibkr.py` | Jarvis's IBKR API connection (ib_async): account guard, reconnects, QQQ option events in, orders out. Only orders tagged "jarvis" are ever changed. |
+| `ibkr_plan.py` | The exit structure (per-contract linked PT/stop groups), the auto-protect decision and the rule that keeps stops at or below the contracts held. |
+| `ibkr_trade.py` | The IBKR trade manager: ticket entry or auto-protect, then break-even, the IBKR trail switch, the 15:30 exit, your changes, restart and reconcile. The only place Jarvis buys. |
 | `static/` | The HUD: `index.html` (chat, cards, windows, Position panel), `ticket.html` + `ticket.js` (the entry ticket, shared with the small always-on-top window), `orb.js` (animated reactor), `chart.js`, `graph.js` (force-layout networks), `diagram.js` (boxes in lanes with arrows), `voice.js` (WebRTC client for the voice service). |
 
 ### `voice/` — voice service (`uv run python -m voice`, port 8766)
@@ -266,7 +275,7 @@ These connect to TradingView Desktop's debug port (`127.0.0.1:9222`) using the C
 | File | What it does |
 |---|---|
 | `bridge.mjs` | Draws and removes Jarvis's zones and levels on the one chart showing QQQ, in one layout. It never changes a chart's symbol. |
-| `trades.mjs` | Listens to TradingView's broker feeds and streams snapshots (positions, orders, fills, P&L, live quotes) to `core/trades.py` as JSON lines. It also executes the rules' sell-side commands, checking the broker allow-list, position and quantity again first. Its `enter` command places the split-bracket entry (`watch` streams quotes for the ticket's contracts, `cancel` pulls working orders), with the entry fences checked again. |
+| `trades.mjs` | Listens to TradingView's broker feeds and streams snapshots (positions, orders, fills, P&L, live quotes) to `core/trades.py` as JSON lines. It also executes the rules' sell-side commands, checking the broker allow-list, position and quantity again first (`watch` streams quotes for the ticket's contracts, `cancel` pulls working sell orders). It never buys: `enter` is refused, entries go through the IBKR API. |
 
 ### `jarvis_home/`
 
@@ -301,7 +310,7 @@ Everything lives in `%LOCALAPPDATA%\Jarvis`; set `JARVIS_DATA_DIR` to use anothe
 | `jarvis.db` | Conversations, messages, memories, proposals, approvals, the audit log, routine runs, zones and settings (including an armed trade plan). It's kept out of OneDrive, which can corrupt a live SQLite database. |
 | `api_token` | The local API token, generated once. |
 | `tavily_api_key`, `google_places_api_key` | Keys for web search and places. |
-| `trade_rules.json` | Optional overrides for the trade rules, including allowed brokers. |
+| `trade_rules.json` | Optional overrides for the trade rules, including allowed brokers and the `ibkr` block (IBKR API connection and account). |
 | `home\` | Jarvis's Claude Code home (persona copied from `jarvis_home/`). |
 | `logs\` | Core, voice and supervisor logs (`core.log`, …). |
 

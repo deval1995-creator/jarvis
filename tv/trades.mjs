@@ -11,10 +11,9 @@
 // commands on stdin, one JSON line each. Every command is checked here again, against the live
 // account, before it goes to the broker: only the brokers in JARVIS_TRADES_BROKERS (default:
 // paper), only SELL orders against a LONG position he holds, never more than he holds, stops
-// and limits only (plus closing the position at market for the time exit). The one buy is `enter`
-// (sent only after he confirms the HUD ticket): 2 or 3 single-contract market orders on a QQQ
-// option expiring today, each with its own stop (and target), before 15:30 New York, and only
-// when he holds no QQQ option and no QQQ option buy is working. Nothing else that buys, adds or reverses can pass. `watch` only streams quotes.
+// and limits only (plus closing the position at market for the time exit). Nothing that buys, adds or
+// reverses can pass: the ticket's entries go through the IBKR API (core/ibkr.py), and `enter` is refused.
+// `watch` only streams quotes.
 //
 //   node tv/trades.mjs            watch (the Core runs this and reads the lines)
 //   node tv/trades.mjs once       one snapshot, then exit
@@ -141,68 +140,13 @@ const EXEC = (cmd, allowed) => `(async (cmd, allowed) => {
   if (cmd.cmd === 'cancel') {  // cancelling a sell order only ever reduces risk; allowed with or without a position
     const o = find(cmd.id);
     if (!o) return { ok: true, note: 'already gone' };
-    // a BUY only when it's one of the rules' own unfilled entry orders (ids from the enter result)
-    const entry = o.side === 1 && Array.isArray(cmd.entry_ids) && cmd.entry_ids.map(String).includes(String(o.id));
-    if (o.symbol !== cmd.symbol || (o.side !== -1 && !entry)) return { ok: false, error: 'not a sell order or my entry on ' + cmd.symbol };
+    if (o.symbol !== cmd.symbol || o.side !== -1) return { ok: false, error: 'not a sell order on ' + cmd.symbol };
     const r = await b.cancelOrder(o.id);
     return { ok: r !== false };
   }
   const positions = await b.positions();
-  if (cmd.cmd === 'enter') {  // the only BUY: 2-3 market orders of 1 contract, each with its own stop (and TP)
-    const test = id.includes('paper') && typeof cmd.test_symbol === 'string' && cmd.test_symbol !== '' ? cmd.test_symbol : null;
-    const opt = /^OPRA:QQQ(\\d{6})[CP]\\d+(\\.\\d+)?$/.exec(String(cmd.symbol));
-    if (!opt && !(test !== null && cmd.symbol === test)) return { ok: false, error: 'entries are for QQQ options only, not ' + cmd.symbol };
-    if (cmd.side !== 1) return { ok: false, error: 'entries are long only' };
-    // TradingView Paper keeps ONE bracket per position (each new order's bracket replaces the last and covers the
-    // whole position), so one-bracket-per-contract entries can't work there (seen live, 1 Dec 2026)
-    if (id.includes('paper')) return { ok: false, error: 'TradingView Paper merges brackets into one per position, so split entries need IBKR' };
-    // today's expiry only (the paper test symbol has none), never before 09:30 and never at or after 15:30 New York time
-    // or the earlier exit time Python sends on an early-close day
-    const now = Date.now();
-    const ny = {};
-    for (const p of new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: '2-digit', month: '2-digit',
-      day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(now))) ny[p.type] = p.value;
-    if (opt && opt[1] !== ny.year + ny.month + ny.day) return { ok: false, error: 'only an option expiring today can be entered' };
-    if (Number(ny.hour) * 60 + Number(ny.minute) < 9 * 60 + 30) return { ok: false, error: 'too early to enter: before 09:30 New York' };
-    if (Number(ny.hour) * 60 + Number(ny.minute) >= 15 * 60 + 30) return { ok: false, error: 'too late to enter: past 15:30 New York' };
-    if (cmd.exit_by !== undefined && cmd.exit_by !== null && !(now < Number(cmd.exit_by))) return { ok: false, error: 'too late to enter: past the exit time' };
-    const legs = cmd.legs;
-    if (!Array.isArray(legs) || legs.length < 2 || legs.length > 3) return { ok: false, error: 'an entry is 2 or 3 contracts' };
-    const price = (x) => typeof x === 'number' && isFinite(x) && x > 0;
-    for (const l of legs) {
-      if (!l || !price(l.stop) || !(l.tp === null || (price(l.tp) && l.tp > l.stop))) return { ok: false, error: 'bad stop or target' };
-    }
-    // one QQQ option trade at a time: any strike or expiry counts (and, on paper, the test symbol)
-    const family = (s) => /^OPRA:QQQ/.test(String(s)) || (test !== null && s === test);
-    if (positions.some((p) => family(p.symbol) && p.qty)) return { ok: false, error: 'already in a QQQ option position' };
-    if (orders.some((o) => family(o.symbol) && o.side === 1 && (o.status === 6 || o.status === 4))) return { ok: false, error: 'a QQQ option buy is already working' };
-    const before = new Set(orders.map((o) => String(o.id)));
-    const results = await Promise.all(legs.map(async (l) => {
-      const pre = { symbol: cmd.symbol, side: 1, qty: 1, type: 2, duration: { type: 'DAY' }, stopLoss: l.stop };
-      if (l.tp !== null) pre.takeProfit = l.tp;
-      try {
-        const r = await b.placeOrder(pre);
-        if (r === false) return { id: null, error: 'rejected by the broker' };
-        const oid = r && (r.orderId || r.id);
-        return { id: oid ? String(oid) : null, error: null };
-      } catch (e) { return { id: null, error: String((e && e.message) || e).slice(0, 200) }; }
-    }));
-    // the broker accepted an order but didn't return its id: find it in the order list (a new market BUY on this
-    // symbol), matched to its leg by the take-profit it carries (none for the runner)
-    for (let k = 0; k < 30 && results.some((x) => !x.id && !x.error); k++) {
-      await new Promise((res) => setTimeout(res, 100));
-      const fresh = (await b.orders()).filter((o) => !before.has(String(o.id)) && o.symbol === cmd.symbol && o.side === 1 && o.type === 2);
-      const taken = new Set(results.map((x) => x.id).filter(Boolean));
-      legs.forEach((l, n) => {
-        if (results[n].id || results[n].error) return;
-        const m = fresh.find((o) => !taken.has(String(o.id)) &&
-          (l.tp === null ? !(Number(o.takeProfit) > 0) : Math.abs(Number(o.takeProfit) - l.tp) < 0.005));
-        if (m) { results[n].id = String(m.id); taken.add(String(m.id)); }
-      });
-    }
-    const errors = results.map((x) => x.error);
-    return { ok: errors.some((e) => e === null), ids: results.map((x) => x.id), errors };
-  }
+  // entries go through the IBKR API (core/ibkr.py) since 1 Dec 2026: TradingView never buys
+  if (cmd.cmd === 'enter') return { ok: false, error: 'entries go through IBKR (core/ibkr.py), not TradingView' };
   const pos = positions.find((p) => p.symbol === cmd.symbol && p.qty);
   if (!pos) return { ok: false, error: 'no open position in ' + cmd.symbol };
   if (pos.side !== 1) return { ok: false, error: 'only long positions are managed' };

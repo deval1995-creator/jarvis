@@ -9,14 +9,13 @@ at-the-money QQQ option (strike nearest QQQ's last price) and is priced from its
 A preview hands back a single-use token that lasts 10 s and is bound to that preview (symbol,
 contracts, stop %). Confirm re-checks every rule against the latest reading, prices the legs
 again from the ask then with the same percentages (refused if the ask moved more than 5% from the
-preview's), then builds the `enter` command for tv/trades.mjs: one market order per contract,
-each with its own stop, the first with PT1 as its take-profit, the second (of 3) with PT2, the
-last (the runner) stop only.
-Everything is checked here in Python. tv/trades.mjs re-checks all of it before it places
-anything, except the confirm token: only Python sees the HUD, so the token is checked here alone.
+preview's), then returns the IBKR entry: one market BUY for the contracts, through the IBKR
+API (core/ibkr.py). The exits are priced from the actual fill by the IBKR trade manager
+(core/ibkr_trade.py), not from the ask.
 
-Refused unless: the account can be seen (a fresh reading), the broker is allowed, it's a market
-day between 09:30 ET and the time exit, there is no QQQ option position and no entry working.
+Refused unless: the account can be seen (a fresh TradingView reading, for the prices), IBKR is
+connected to the right account, it's a market day between 09:30 ET and the time exit, and there
+is no QQQ option position (TradingView or IBKR), no QQQ option order and no entry working.
 There is no Claude tool for this: only the HUD button and its API endpoint.
 """
 
@@ -66,7 +65,8 @@ class TicketDesk:
         """The ticket's default stop, in percent (config "entry_stop_pct", a fraction)."""
         return round(self.cfg["entry_stop_pct"] * 100, 6)
 
-    def preview(self, side, qty, stop_pct, snap: dict, now: float, pending: dict | None = None) -> dict:
+    def preview(self, side, qty, stop_pct, snap: dict, now: float, pending: dict | None = None,
+                ibkr: dict | None = None) -> dict:
         self.tickets.clear()  # one ticket at a time: a new preview voids the last
         if stop_pct is None:
             stop_pct = self.stop_pct_default()
@@ -76,7 +76,7 @@ class TicketDesk:
             return {"error": "An entry is 2 or 3 contracts."}
         if isinstance(stop_pct, bool) or not isinstance(stop_pct, (int, float)) or not STOP_PCT[0] <= stop_pct <= STOP_PCT[1]:
             return {"error": f"The stop must be {STOP_PCT[0]}% to {STOP_PCT[1]}% below the ask."}
-        err = self._refusal(snap, now, pending)
+        err = self._refusal(snap, now, pending, ibkr)
         if err:
             return {"error": err}
         symbol, err = self._symbol(side, snap, now)
@@ -94,11 +94,13 @@ class TicketDesk:
         self.tickets[token] = {**t, "side": side, "stop_pct": stop_pct, "at": now}
         return t
 
-    def confirm(self, token: str, snap: dict, now: float, pending: dict | None = None) -> tuple[dict | None, str | None]:
+    def confirm(self, token: str, snap: dict, now: float, pending: dict | None = None,
+                ibkr: dict | None = None) -> tuple[dict | None, str | None]:
+        """The IBKR entry {"contract", "qty", "stop_pct" (a fraction), "req"}, or why not."""
         t = self.tickets.pop(str(token), None)  # single use, whatever happens next
         if t is None or not 0 <= now - t["at"] <= TOKEN_TTL_S:
             return None, "ticket expired"
-        err = self._refusal(snap, now, pending)  # every rule again, against the reading now
+        err = self._refusal(snap, now, pending, ibkr)  # every rule again, against the reading now
         if err:
             return None, err
         symbol, err = self._symbol(t["side"], snap, now)
@@ -110,19 +112,17 @@ class TicketDesk:
         ask = self._ask(symbol, snap)
         if ask is None or abs(ask - t["ask"]) > ASK_MOVE * t["ask"] + 1e-9:
             return None, "Price moved, preview again."
-        stop, pt1, pt2 = self._prices(ask, t["qty"], t["stop_pct"])
+        stop, _, _ = self._prices(ask, t["qty"], t["stop_pct"])
         if stop >= ask:
             return None, "Price moved, preview again."
-        legs = [("pt1", pt1)] + ([("pt2", pt2)] if t["qty"] == 3 else []) + [("runner", None)]
-        req = f"enter-{next(self._req)}"
-        x = exit_dt(self.cfg, now)
-        cmd = {"cmd": "enter", "req": req, "symbol": symbol, "side": 1,
-               "legs": [{"tp": tp, "stop": stop} for _, tp in legs],
-               "test_symbol": self._test_symbol(snap), "exit_by": int(x.timestamp() * 1000) if x else None}
-        self.entry = {"symbol": symbol, "name": t["name"], "qty": t["qty"],
-                      "legs": [{"role": role, "tp": tp, "stop": stop} for role, tp in legs],
-                      "stop_pct": t["stop_pct"], "ask": ask, "sent_at": now, "req": req}
-        return cmd, None
+        c = contract(symbol)
+        if c["kind"] != "option":
+            return None, "IBKR entries are QQQ options only."
+        entry = {"contract": {"con_id": None, "expiry": "20" + c["expiry"], "right": "C" if c["right"] == "call" else "P",
+                              "strike": float(c["strike"])},
+                 "qty": t["qty"], "stop_pct": t["stop_pct"] / 100, "req": f"enter-{next(self._req)}"}
+        self.entry = entry
+        return entry, None
 
     def watch_symbols(self, snap: dict, now: float) -> list[str] | None:
         """What the ticket needs quoted: today's ATM call and put (plus the paper test symbol).
@@ -155,18 +155,20 @@ class TicketDesk:
 
     # ---------- the rules ----------
 
-    def _refusal(self, snap: dict, now: float, pending: dict | None) -> str | None:
+    def _refusal(self, snap: dict, now: float, pending: dict | None, ibkr: dict | None = None) -> str | None:
+        """ibkr: the watcher's view of the IBKR connection {"state","up","why","holding"} (None: not checked here)."""
+        if ibkr is not None:
+            if ibkr.get("state") == "off":
+                return 'IBKR entries are off: turn on "ibkr" in trade_rules.json.'
+            if not ibkr.get("up"):
+                return f"IBKR isn't connected ({ibkr.get('why') or 'no connection'})."
+            if ibkr.get("holding"):
+                return "You already have a QQQ option position or order at IBKR."
         if not snap or snap.get("status") != "ok":
             return "I can't see your account right now."
         seen = snap.get("at")
         if not isinstance(seen, (int, float)) or now - seen / 1000 > FRESH_S:
             return "My reading of your account is out of date."
-        b = (snap.get("broker_id") or "").lower()
-        if not b or not any(a.lower() in b for a in self.cfg["brokers"]):
-            return f"Entries only go through {', '.join(self.cfg['brokers'])}, not {snap.get('broker')}."
-        if any(m.lower() in b for m in self.cfg.get("entry_merging_brokers") or []):
-            return (f"{snap.get('broker') or 'This broker'} keeps one bracket for the whole position, so the split entry "
-                    "can't work there. Use IBKR.")
         d = datetime.fromtimestamp(now, ET)
         x = exit_dt(self.cfg, now)
         if not is_market_day(d.date()) or x is None:

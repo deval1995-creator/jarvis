@@ -126,10 +126,14 @@ def create_app(
     # Your broker positions, read through TradingView. Started with the Core. Orders only come
     # from the trade rules, once Deval arms them for a trade (core/trade_rules.py), and from the
     # HUD's entry ticket on his Confirm, whose trade the split rules then manage (core/split_rules.py).
+    from core.ibkr_trade import IbkrTrader
+
     trade_rules = RuleBook(store=SettingsStore(conn))
+    # Ticket entries and auto-protect go through the IBKR API (core/ibkr.py), managed by core/ibkr_trade.py.
     trades = TradeWatcher(broadcast=hub.broadcast,
                           announce=RoutineContext(board=board, broadcast=hub.broadcast, token=token, conn=conn).announce,
-                          rules=trade_rules, split=SplitRules(trade_rules.cfg, SettingsStore(conn, SplitRules.KEY)))
+                          rules=trade_rules, split=SplitRules(trade_rules.cfg, SettingsStore(conn, SplitRules.KEY)),
+                          ibkr=IbkrTrader(trade_rules.cfg, SettingsStore(conn, IbkrTrader.KEY)))
     app_scheduler: list = []
     backend_factory_given = backend_factory is not None
     app_browser: list = []  # Jarvis's own web browser, closed on shutdown
@@ -319,6 +323,9 @@ def create_app(
             trade_task = asyncio.create_task(trades.run())
             background_tasks.add(trade_task)
             trade_task.add_done_callback(background_tasks.discard)
+            ibkr_task = asyncio.create_task(trades.run_ibkr())  # returns at once when IBKR is off
+            background_tasks.add(ibkr_task)
+            ibkr_task.add_done_callback(background_tasks.discard)
         yield
         watcher.cancel()
         for task in turn_tasks | background_tasks:

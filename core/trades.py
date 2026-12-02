@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 
+from core.ibkr import IbkrLink
 from core.scheduler import ET
 
 log = logging.getLogger(__name__)
@@ -280,7 +281,8 @@ class TradeWatcher:
     """Runs tv/trades.mjs for as long as the Core runs; restarts it if it dies."""
 
     def __init__(self, broadcast: Callable[[dict], Awaitable[None]] | None = None,
-                 announce: Callable[..., Awaitable[None]] | None = None, rules=None, split=None):
+                 announce: Callable[..., Awaitable[None]] | None = None, rules=None, split=None, ibkr=None, link=None):
+        from core.ibkr_trade import IbkrTrader
         from core.split_rules import SplitRules
         from core.trade_entry import TicketDesk
         from core.trade_rules import RuleBook
@@ -298,6 +300,12 @@ class TradeWatcher:
         self.announce = announce
         self.proc: asyncio.subprocess.Process | None = None
         self.rules_failing: set[str] = set()  # rules calls that raised last time (said once, until that call works)
+        # Ticket entries and auto-protect: the IBKR API (core/ibkr.py) and its trade manager (core/ibkr_trade.py)
+        self.ibkr = ibkr or IbkrTrader(self.rules.cfg)
+        self.link = link if link is not None else IbkrLink(self.rules.cfg, self._ibkr_push)
+        self._ibq: asyncio.Queue = asyncio.Queue()
+        self._quote_watched: int | None = None
+        self._refused = ""  # why IBKR refused the last ticket buy
 
     def status(self) -> dict:
         s = dict(self.tracker.state)
@@ -307,7 +315,84 @@ class TradeWatcher:
         s["rules"] = self._engine().public()
         # pre-fills the ticket's stop %; the quotes are what the ticket shows (the ATM call and put, bid/ask)
         s["ticket"] = {"stop_pct_default": self.desk.stop_pct_default(), "quotes": self._quotes()}
+        s["ibkr"] = {**self.ibkr.public(), "link": self.link.status()}
         return s
+
+    def ibkr_view(self) -> dict:
+        """What the ticket needs to know about IBKR."""
+        st = self.link.status()
+        return {"state": st["state"], "up": st["state"] == "up" and st["account_ok"],
+                "why": st.get("why") or st["state"], "holding": self.ibkr.holding()}
+
+    def _ibkr_symbol(self) -> str | None:
+        """TradingView's symbol for the contract the IBKR manager holds (for its bid, and to keep the RuleBook off it)."""
+        t = self.ibkr.trade
+        c = t and t.get("contract")
+        return self.link.tv_symbol(c) if c and c.get("con_id") else None
+
+    def _ibkr_push(self, ev: dict) -> None:
+        """IbkrLink's callback: never waits, just queues."""
+        self._ibq.put_nowait(ev)
+
+    async def run_ibkr(self) -> None:
+        """The IBKR side: the connection, its events and a 1 s tick (entry timeout, time exit, his cancels)."""
+        link_task = asyncio.create_task(self.link.run())
+        try:
+            while True:
+                try:
+                    ev = await asyncio.wait_for(self._ibq.get(), 1.0)
+                except asyncio.TimeoutError:
+                    ev = None
+                try:
+                    await self.ibkr_step(ev)
+                except Exception:
+                    log.exception("ibkr step failed")
+        finally:
+            link_task.cancel()
+
+    async def ibkr_step(self, ev: dict | None, now: float | None = None) -> None:
+        now = now or time.time()
+        before = json.dumps(self._public(), sort_keys=True, default=str)
+        if ev is None:
+            acts, events = self._rules_call(lambda n: self.ibkr.tick(n), now)
+        else:
+            acts, events = self._rules_call(lambda e: self.ibkr.on_event(e, now), ev)
+            if ev.get("kind") == "link" and ev.get("state") == "up" and ev.get("account_ok"):
+                try:
+                    snap = await self.link.snapshot()
+                    more_a, more_e = self._rules_call(lambda s: self.ibkr.reconcile(s, now), snap)
+                    acts, events = acts + more_a, events + more_e
+                except Exception:
+                    log.exception("ibkr: reconcile failed")
+        await self._ibkr_send(acts)
+        t = self.ibkr.trade
+        cid = t and t["contract"].get("con_id")
+        if cid and cid != self._quote_watched:
+            self._quote_watched = cid
+            try:
+                await self.link.watch_quote(cid)
+            except Exception:
+                log.exception("ibkr: couldn't stream the option's quote")
+        for e in events:
+            await self._say(e)
+        if self.broadcast and (events or json.dumps(self._public(), sort_keys=True, default=str) != before):
+            await self.broadcast({"type": "position", **self.status()})
+
+    async def _ibkr_send(self, acts: list[dict]) -> None:
+        for a in acts:
+            log.info("ibkr: %s", a)
+            try:
+                await self.link.execute(a)
+            except Exception as e:
+                log.warning("ibkr: %s refused: %s", a.get("act"), e)
+                if a["act"] == "buy":
+                    self._refused = str(e)
+                    for ev in self.ibkr.abandon(str(e)):
+                        await self._say(ev)
+                else:
+                    await self._say({"title": "IBKR refused", "level": "warn",
+                                     "text": f"Sir, IBKR refused an order ({a['act']}): {e}",
+                                     "say": "Sir, IBKR refused one of my orders. Check your stops."})
 
     def _quotes(self) -> list[dict]:
         at = self.snap.get("at")
@@ -326,6 +411,18 @@ class TradeWatcher:
         else:
             self.snap = snap
             await self._watch(snap)
+            ibkr_sym = self._ibkr_symbol()
+            if ibkr_sym:
+                q = (snap.get("quotes") or {}).get(ibkr_sym) or {}
+                if isinstance(q.get("bid"), (int, float)) and q["bid"] > 0:
+                    cid = self.ibkr.trade["contract"]["con_id"]
+                    b_acts, b_events = self._rules_call(lambda b: self.ibkr.on_bid(cid, b, time.time()), q["bid"])
+                    await self._ibkr_send(b_acts)
+                    for e in b_events:
+                        await self._say(e)
+                # the IBKR manager runs that contract: the RuleBook never sees it
+                snap = {**snap, "positions": [p for p in snap.get("positions") or [] if p.get("symbol") != ibkr_sym],
+                        "working": [o for o in snap.get("working") or [] if o.get("symbol") != ibkr_sym]}
             engine = self._engine()
             split = engine is self.split
             managed = engine.plan.symbol if engine.plan else (self.split.entry or {}).get("symbol") if split else None
@@ -346,7 +443,10 @@ class TradeWatcher:
 
             def theirs(e: dict) -> bool:
                 """The rules announce their own sales ("PT1 sold ..."), so don't also say "Trimmed the position";
-                the split rules also announce the entry and its fills ("You're in, sir: 3 at ...")."""
+                the split rules also announce the entry and its fills ("You're in, sir: 3 at ...");
+                the IBKR manager announces everything about its contract."""
+                if ibkr_sym and e.get("symbol") == ibkr_sym:
+                    return True
                 if not managed or e.get("symbol") != managed:
                     return False
                 return (e["kind"] == "resize" and (e.get("down") or split)) or (e["kind"] == "entry" and split)
@@ -392,23 +492,24 @@ class TradeWatcher:
 
     async def ticket(self, side, qty, stop_pct, now: float | None = None) -> dict:
         """The HUD's entry ticket: a preview with a single-use token (core/trade_entry.py)."""
-        return self.desk.preview(side, qty, stop_pct, self.snap, now or time.time(), pending=self.pending_entry)
+        return self.desk.preview(side, qty, stop_pct, self.snap, now or time.time(), pending=self.ibkr.trade,
+                                 ibkr=self.ibkr_view())
 
     async def confirm_ticket(self, token: str, now: float | None = None) -> dict:
-        """Deval clicked Confirm: every rule is checked again on the latest reading, then the entry goes out."""
-        cmd, err = self.desk.confirm(token, self.snap, now or time.time(), pending=self.pending_entry)
+        """Deval clicked Confirm: every rule is checked again on the latest reading, then ONE BUY goes to IBKR."""
+        now = now or time.time()
+        entry, err = self.desk.confirm(token, self.snap, now, pending=self.ibkr.trade, ibkr=self.ibkr_view())
         if err:
             return {"ok": False, "error": err}
-        self.pending_entry = self.desk.entry  # the split rules take it from here, and say when it's done
-        self.split.expect(self.pending_entry)
-        log.info("trade entry: %s", cmd)
-        try:
-            await self.send(cmd)
-        except Exception as e:
-            log.exception("couldn't send the entry")
-            self.split.expect(None)
-            self.pending_entry = None
-            return {"ok": False, "error": f"The trade watcher isn't running ({e})."}
+        log.info("trade entry: %s", entry)
+        acts, events = self.ibkr.enter(entry, now)
+        for e in events:
+            await self._say(e)
+        if not acts:
+            return {"ok": False, "error": events[0]["text"] if events else "refused"}
+        await self._ibkr_send(acts)
+        if not self.ibkr.active():  # IBKR refused the buy before it was sent (already said)
+            return {"ok": False, "error": "IBKR refused the entry: " + (self._refused or "see the log")}
         return {"ok": True, "error": None}
 
     async def send(self, cmd: dict) -> None:
@@ -424,6 +525,9 @@ class TradeWatcher:
         want = self.desk.watch_symbols(snap, now)
         if want is None:
             return
+        sym = self._ibkr_symbol()
+        if sym and sym not in want:
+            want = want + [sym]  # the IBKR trade's own contract, for its bid
         lost = "NASDAQ:QQQ" not in (snap.get("quotes") or {}) and now - self.watch_sent_at > 5  # e.g. TradingView reloaded
         if want == self.watching and not lost:
             return
@@ -495,7 +599,8 @@ class TradeWatcher:
                 log.exception("trade announcement failed")
 
     def _public(self) -> dict:
-        return {**self.tracker.state, "rules": self._engine().public(), "quotes": self._quotes()}
+        return {**self.tracker.state, "rules": self._engine().public(), "quotes": self._quotes(),
+                "ibkr": self.ibkr.public()}
 
     async def run(self) -> None:
         backoff = 5

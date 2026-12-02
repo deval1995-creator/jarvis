@@ -72,7 +72,7 @@ def test_confirm_once_within_10s():
     d = TicketDesk(CFG)
     t = d.preview("call", 2, 15, snap(), NOW)
     cmd, err = d.confirm(t["token"], snap(now=NOW + 5), NOW + 5)
-    assert err is None and cmd["cmd"] == "enter"
+    assert err is None and cmd["qty"] == 2
     assert d.confirm(t["token"], snap(now=NOW + 6), NOW + 6) == (None, "ticket expired")
     t2 = d.preview("call", 2, 15, snap(), NOW)
     assert d.confirm(t2["token"], snap(now=NOW + 11), NOW + 11) == (None, "ticket expired")
@@ -124,13 +124,9 @@ def test_refused_on_a_closed_day():
     assert "error" in TicketDesk(CFG).preview("call", 2, 15, snap(now=sat), sat)
 
 
-def test_refused_broker_not_allowed():
+def test_tradingview_broker_doesnt_matter_for_entries():
     d = TicketDesk({**DEFAULTS, "brokers": ["paper"]})
-    assert "error" in d.preview("call", 2, 15, snap(broker_id="ibkr"), NOW)
-    d = TicketDesk(CFG)
-    t = d.preview("call", 2, 15, snap(), NOW)
-    cmd, err = d.confirm(t["token"], snap(broker_id="other"), NOW + 1)
-    assert cmd is None and "through" in err
+    assert "error" not in d.preview("call", 2, 15, snap(broker_id="ibkr"), NOW)
 
 
 def test_refused_when_blind_or_stale():
@@ -149,21 +145,16 @@ def test_qty_must_be_2_or_3():
         assert "error" in d.preview("call", 2, pct, snap(), NOW)
 
 
-def test_enter_command_roles():
+def test_confirm_builds_the_ibkr_entry():
     d = TicketDesk(CFG)
     t = d.preview("call", 3, 15, snap(), NOW)
-    cmd, err = d.confirm(t["token"], snap(), NOW + 1)
-    assert err is None
-    assert cmd["symbol"] == CALL and cmd["side"] == 1 and cmd["test_symbol"] is None and cmd["req"]
-    assert cmd["legs"] == [{"tp": 2.91, "stop": 2.25}, {"tp": 3.17, "stop": 2.25}, {"tp": None, "stop": 2.25}]
-    assert cmd["exit_by"] == int(exit_dt(CFG, NOW).timestamp() * 1000) == int(at(15, 30) * 1000)
-    e = d.entry
-    assert e["symbol"] == CALL and e["qty"] == 3 and e["stop_pct"] == 15 and e["ask"] == 2.64 and e["req"] == cmd["req"]
-    assert [leg["role"] for leg in e["legs"]] == ["pt1", "pt2", "runner"]
-    t = d.preview("call", 2, 15, snap(), NOW)
-    cmd, _ = d.confirm(t["token"], snap(), NOW + 1)
-    assert cmd["legs"] == [{"tp": 2.91, "stop": 2.25}, {"tp": None, "stop": 2.25}]
-    assert [leg["role"] for leg in d.entry["legs"]] == ["pt1", "runner"]
+    entry, err = d.confirm(t["token"], snap(), NOW + 1)
+    assert err is None and entry["req"]
+    assert entry["contract"] == {"con_id": None, "expiry": "20261130", "right": "C", "strike": 656.0}
+    assert (entry["qty"], entry["stop_pct"]) == (3, 0.15)
+    t = d.preview("put", 2, 12, snap(), NOW)
+    entry, _ = d.confirm(t["token"], snap(), NOW + 1)
+    assert entry["contract"]["right"] == "P" and entry["qty"] == 2 and entry["stop_pct"] == 0.12
 
 
 def test_confirm_refuses_when_the_atm_strike_moved():
@@ -180,23 +171,6 @@ def test_confirm_refuses_when_the_ask_fell_to_the_stop():
     assert cmd is None and err
 
 
-def test_confirm_rebuilds_the_legs_from_the_ask_now():
-    """His choice was percentages: the stop and targets follow an ask that moved a little since the preview."""
-    d = TicketDesk(CFG)
-    t = d.preview("call", 3, 15, snap(), NOW)          # ask 2.64: stop 2.25, PT1 2.91, PT2 3.17
-    cmd, err = d.confirm(t["token"], snap(ask=2.72), NOW + 1)  # +3%
-    assert err is None
-    assert cmd["legs"] == [{"tp": 3.00, "stop": 2.32}, {"tp": 3.27, "stop": 2.32}, {"tp": None, "stop": 2.32}]
-    e = d.entry
-    assert e["ask"] == 2.72 and e["stop_pct"] == 15
-    assert e["legs"] == [{"role": "pt1", "tp": 3.00, "stop": 2.32}, {"role": "pt2", "tp": 3.27, "stop": 2.32},
-                         {"role": "runner", "tp": None, "stop": 2.32}]
-    t = d.preview("call", 2, 12, snap(), NOW)
-    cmd, err = d.confirm(t["token"], snap(ask=2.6136), NOW + 1)  # -1%, the 12% stop he picked
-    assert err is None and cmd["legs"] == [{"tp": up(2.6136 * 1.1, 0.01), "stop": up(2.6136 * 0.88, 0.01)},
-                                           {"tp": None, "stop": up(2.6136 * 0.88, 0.01)}]
-
-
 def test_confirm_refuses_when_the_ask_moved_more_than_5_percent():
     for ask in (2.80, 2.48):                              # +6%, -6%
         d = TicketDesk(CFG)
@@ -206,28 +180,42 @@ def test_confirm_refuses_when_the_ask_moved_more_than_5_percent():
     d = TicketDesk(CFG)
     t = d.preview("call", 2, 15, snap(), NOW)
     cmd, err = d.confirm(t["token"], snap(ask=2.772), NOW + 1)  # exactly +5%: still his card
-    assert err is None and cmd["legs"][0] == {"tp": 3.05, "stop": 2.36}
-
-
-def test_paper_test_symbol_only_on_paper():
-    # the test-symbol logic itself (Paper is refused by default since 1 Dec 2026: it merges brackets)
-    cfg = {**CFG, "entry_test_symbol": "COINBASE:SOLUSD", "entry_merging_brokers": []}
-    quotes = {"NASDAQ:QQQ": {"last": 656.4}, "COINBASE:SOLUSD": {"bid": 199.0, "ask": 200.0, "last": 199.5},
-              CALL: {"bid": 2.60, "ask": 2.64, "last": 2.62}}
-    d = TicketDesk(cfg)
-    t = d.preview("call", 2, 15, snap(broker_id="paper", quotes=quotes), NOW)
-    assert t["symbol"] == "COINBASE:SOLUSD" and t["stop"] == 170.0 and t["pt1"] == 220.0
-    cmd, err = d.confirm(t["token"], snap(broker_id="paper", quotes=quotes), NOW + 1)
-    assert err is None and cmd["symbol"] == "COINBASE:SOLUSD" and cmd["test_symbol"] == "COINBASE:SOLUSD"
-    assert "error" in d.preview("call", 2, 15, snap(broker_id="paper", quotes=quotes, positions=[held("COINBASE:SOLUSD")]), NOW)
-    t = d.preview("call", 2, 15, snap(broker_id="ibkr", quotes=quotes), NOW)  # never on IBKR
-    assert t["symbol"] == CALL
+    assert err is None and cmd["qty"] == 2
 
 
 # ---------- the watcher ----------
 
-def watcher(cfg=CFG):
-    w = tr.TradeWatcher(rules=RuleBook(cfg))
+class FakeLink:
+    """IbkrLink's surface, connected to a paper account; records what it was asked to do."""
+
+    def __init__(self, state="up", ok=True, why=""):
+        self.st = {"state": state, "account_ok": ok, "why": why}
+        self.done, self.fail = [], None
+
+    def status(self):
+        return dict(self.st)
+
+    async def execute(self, action):
+        if self.fail:
+            raise RuntimeError(self.fail)
+        self.done.append(action)
+
+    async def snapshot(self):
+        return {"orders": [], "positions": [], "execs": []}
+
+    async def watch_quote(self, con_id):
+        self.done.append({"act": "watch_quote", "con_id": con_id})
+
+    async def run(self):
+        return None
+
+    tv_symbol = staticmethod(tr.IbkrLink.tv_symbol)
+
+
+def watcher(cfg=CFG, link=None):
+    link = link or FakeLink()
+    w = tr.TradeWatcher(rules=RuleBook(cfg), link=link)
+    w.ibkr.on_event({"kind": "link", **link.status()}, NOW)
     sent = []
 
     async def send(cmd):
@@ -250,30 +238,94 @@ def test_watcher_keeps_the_atm_pair_watched():
     assert sent[-1]["symbols"] == ["OPRA:QQQ261130C658.0", "OPRA:QQQ261130P658.0"]
 
 
-def test_watcher_ticket_and_confirm_send_enter_once():
+def test_confirm_sends_one_ibkr_buy():
     w, sent = watcher()
-    s = snap()
-    asyncio.run(w.handle(s))
+    asyncio.run(w.handle(snap()))
     t = asyncio.run(w.ticket("call", 3, 15, now=NOW))
     assert t["symbol"] == CALL
-    r = asyncio.run(w.confirm_ticket(t["token"], now=NOW + 2))
-    assert r == {"ok": True, "error": None}
-    enters = [c for c in sent if c["cmd"] == "enter"]
-    assert len(enters) == 1 and enters[0]["legs"][0] == {"tp": 2.91, "stop": 2.25}
-    assert w.pending_entry["req"] == enters[0]["req"] and w.pending_entry["qty"] == 3
+    assert asyncio.run(w.confirm_ticket(t["token"], now=NOW + 2)) == {"ok": True, "error": None}
+    buys = [a for a in w.link.done if a["act"] == "buy"]
+    assert len(buys) == 1 and buys[0]["qty"] == 3 and buys[0]["contract"]["strike"] == 656.0
+    assert not [c for c in sent if c.get("cmd") == "enter"]  # nothing through TradingView any more
     assert asyncio.run(w.confirm_ticket(t["token"], now=NOW + 3)) == {"ok": False, "error": "ticket expired"}
     t2 = asyncio.run(w.ticket("call", 2, 15, now=NOW + 3))
     assert "error" in t2  # an entry is still working
 
 
-def test_watcher_failed_entry_clears_the_pending_entry():
-    w, sent = watcher()
+def test_ticket_refused_when_ibkr_down():
+    w, _ = watcher(link=FakeLink("down", False, "IB Gateway isn't running"))
     asyncio.run(w.handle(snap()))
     t = asyncio.run(w.ticket("call", 2, 15, now=NOW))
-    asyncio.run(w.confirm_ticket(t["token"], now=NOW + 1))
-    req = w.pending_entry["req"]
-    asyncio.run(w.handle({"type": "result", "req": req, "ok": False, "error": "already in a QQQ option position"}))
-    assert w.pending_entry is None
+    assert "error" in t and "IBKR" in t["error"] and "IB Gateway" in t["error"]
+
+
+def test_ibkr_disabled_ticket_says_so():
+    w, _ = watcher(link=FakeLink("off", False, "IBKR is off"))
+    asyncio.run(w.handle(snap()))
+    assert "trade_rules.json" in asyncio.run(w.ticket("call", 2, 15, now=NOW))["error"]
+
+
+def test_ticket_refused_with_a_qqq_option_at_ibkr():
+    w, _ = watcher()
+    asyncio.run(w.handle(snap()))
+    w.ibkr.on_event({"kind": "position", "contract": {"con_id": 5, "expiry": "20261130", "right": "C", "strike": 650.0},
+                     "qty": 1, "avg_cost": 2.0}, NOW)
+    assert "position" in asyncio.run(w.ticket("call", 2, 15, now=NOW))["error"]
+
+
+def test_refused_buy_clears_the_entry():
+    link = FakeLink()
+    w, _ = watcher(link=link)
+    asyncio.run(w.handle(snap()))
+    t = asyncio.run(w.ticket("call", 2, 15, now=NOW))
+    link.fail = "IBKR doesn't know that contract"
+    r = asyncio.run(w.confirm_ticket(t["token"], now=NOW + 1))
+    assert r["ok"] is False and "contract" in r["error"] and not w.ibkr.active()
+
+
+OPT = {"con_id": 111, "expiry": "20261130", "right": "C", "strike": 656.0}
+
+
+def protected(w):
+    """His own buy of 3 of the ATM call at 2.64: Jarvis protects it."""
+    w.ibkr.on_event({"kind": "position", "contract": OPT, "qty": 3, "avg_cost": 2.64}, NOW)
+    asyncio.run(w.ibkr_step({"kind": "exec", "exec_id": "e1", "order_id": 900, "ref": "", "contract": OPT,
+                             "side": "BOT", "qty": 3, "price": 2.64}, now=NOW))
+
+
+def test_rulebook_ignores_ibkr_managed_contract():
+    w, sent = watcher()
+    protected(w)
+    pos = {"id": "p", "symbol": CALL, "name": CALL, "qty": 3, "side": "long", "avg": 2.64, "pl": 0, "last": 2.64}
+    asyncio.run(w.handle(snap([pos])))
+    assert w.rules.offer is None  # no "arm the rules?" for a trade the IBKR manager already runs
+    assert w.status()["rules"]["state"] == "off"
+
+
+def test_tradingview_bid_reaches_trader():
+    w, _ = watcher()
+    protected(w)
+    w.ibkr.on_event({"kind": "exec", "exec_id": "e2", "order_id": 0, "ref": "jarvis", "contract": OPT, "side": "SLD",
+                     "qty": 1, "price": 2.91}, NOW)
+    asyncio.run(w.handle(snap()))  # TradingView's CALL bid is 2.60
+    assert w.ibkr.trade["high"] == 2.60
+    assert CALL in (w.watching or [])
+
+
+def test_ibkr_quote_used_when_tradingview_is_down():
+    w, _ = watcher()
+    protected(w)
+    asyncio.run(w.ibkr_step({"kind": "quote", "con_id": 111, "bid": 2.70, "ask": 2.72}, now=NOW + 1))
+    assert w.ibkr.trade["high"] == 2.70
+    assert {"act": "watch_quote", "con_id": 111} in w.link.done
+
+
+def test_status_includes_ibkr():
+    w, _ = watcher()
+    protected(w)
+    s = w.status()["ibkr"]
+    assert s["state"] == "managing" and s["qty"] == 3 and s["link"]["state"] == "up"
+    assert {o["role"] for o in s["orders"]} == {"PT1", "stopA", "PT2", "stopB", "runner"}
 
 
 def test_api_ticket_routes_need_the_token(tmp_path):
@@ -334,10 +386,3 @@ def test_ticket_page_is_served_with_the_token(tmp_path):
         assert r.status_code == 200 and '"tk"' in r.text and "__JARVIS_TOKEN__" not in r.text
         assert c.get("/static/ticket.js").status_code == 200
     conn.close()
-
-
-def test_paper_is_refused_it_merges_brackets():
-    """TradingView Paper keeps one bracket per position (seen 1 Dec 2026): the ticket refuses it, before any order."""
-    t = TicketDesk(CFG).preview("call", 2, 15, snap(broker_id="paper"), NOW)
-    assert "error" in t and "one bracket for the whole position" in t["error"]
-    assert "error" not in TicketDesk(CFG).preview("call", 2, 15, snap(broker_id="ibkr"), NOW)

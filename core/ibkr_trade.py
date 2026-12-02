@@ -87,6 +87,19 @@ class IbkrTrader:
         self._save()
         return [{"act": "buy", "key": key, "contract": dict(entry["contract"]), "qty": int(entry["qty"])}], []
 
+    def abandon(self, why: str) -> list[dict]:
+        """The BUY never reached IBKR (refused before sending: unknown contract, not connected): nothing was bought."""
+        t = self.trade
+        if not t or t["phase"] != "entering" or not t["buy"] or t["buy"]["order_id"] is not None:
+            return []
+        self.trade = None
+        self._save()
+        return [event("Entry refused", f"Sir, IBKR refused the entry: {why}", "warn")]
+
+    def holding(self) -> bool:
+        """A QQQ option position or a working QQQ option order at IBKR (any of his or Jarvis's)."""
+        return any(q > 0 for q in self.positions.values()) or any(o["status"] in LIVE for o in self.orders.values())
+
     def on_event(self, ev: dict, now: float) -> tuple[list[dict], list[dict]]:
         k = ev.get("kind")
         if k == "link":

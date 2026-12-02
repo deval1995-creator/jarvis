@@ -491,3 +491,18 @@ def test_a_stop_he_cancels_after_pt1_is_put_back_after_a_moment():
     assert acts == []                                # not straight away
     acts, _ = book.step(b.snap(), now + 9)
     assert [(a["cmd"], a["qty"], a["price"]) for a in acts] == [("place", 1, 4.03)]
+
+
+def test_ibkr_defaults_are_off_and_paper(tmp_path):
+    cfg = tr.load_config(tmp_path / "none.json")
+    assert cfg["ibkr"] == {"enabled": False, "host": "127.0.0.1", "port": 4001, "client_id": 7, "account": None,
+                           "live": False, "auto_protect": True, "entry_fill_s": 5.0, "reconnect_s": 5.0,
+                           "trail_initial_ok": False}
+
+
+def test_ibkr_override_merges_not_replaces(tmp_path):
+    p = tmp_path / "trade_rules.json"
+    p.write_text('{"ibkr": {"port": 7497}}', encoding="utf-8")
+    cfg = tr.load_config(p)
+    assert cfg["ibkr"]["port"] == 7497 and cfg["ibkr"]["enabled"] is False and cfg["ibkr"]["client_id"] == 7
+    assert tr.DEFAULTS["ibkr"]["port"] == 4001  # the defaults themselves are untouched

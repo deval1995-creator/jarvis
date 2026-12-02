@@ -67,6 +67,10 @@ DEFAULTS = {
     "entry_stop_pct": 0.15, # the entry ticket's default stop: 15% below the ask
     "entry_merging_brokers": ["paper"],  # brokers that keep one bracket per POSITION (TradingView Paper): no split entries
     "entry_fill_s": 5.0,    # entry orders not filled after this long are cancelled (split rules)
+    # Ticket entries and auto-protect through the IBKR API (core/ibkr.py). Off unless the local file turns it on;
+    # the account id lives only in the local file. live False = paper (DU...) accounts only.
+    "ibkr": {"enabled": False, "host": "127.0.0.1", "port": 4001, "client_id": 7, "account": None, "live": False,
+             "auto_protect": True, "entry_fill_s": 5.0, "reconnect_s": 5.0, "trail_initial_ok": False},
 }
 
 SIZES = (1, 2, 3)
@@ -79,9 +83,14 @@ def config_path() -> Path:
 
 def load_config(path: Path | None = None) -> dict:
     cfg = dict(DEFAULTS)
+    cfg["ibkr"] = dict(DEFAULTS["ibkr"])
     p = path or config_path()
     try:
-        cfg.update(json.loads(p.read_text(encoding="utf-8")))
+        over = json.loads(p.read_text(encoding="utf-8"))
+        ibkr = over.pop("ibkr", None)
+        cfg.update(over)
+        if isinstance(ibkr, dict):
+            cfg["ibkr"].update(ibkr)  # merged, so a local file sets only what it changes
     except FileNotFoundError:
         pass
     except Exception:  # a broken override file must not stop the Core; use the defaults

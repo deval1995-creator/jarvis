@@ -1,6 +1,6 @@
 # IBKR API entry: the ticket trades through IBKR directly, exits rest at IBKR
 
-**Date:** 1 Dec 2026 · **Status:** awaiting Deval's approval · **Supersedes:** `2026-11-30-split-bracket-entry-design.md`
+**Date:** 1 Dec 2026 · **Status:** approved by Deval, 1 Dec 2026 · **Supersedes:** `2026-11-30-split-bracket-entry-design.md`
 (the TradingView split-bracket entry, which IBKR rejects)
 
 ## Why
@@ -152,6 +152,22 @@ floor) for the Ticket window, labelled as an estimate.
 - Stops are only ever raised; PT limits are never moved (so price protection can't cancel them).
 - Core restart mid-trade: the plan is saved (as the split rules do today) and rebuilt from IBKR's open orders
   (`orderRef`, OCA groups), positions and today's executions.
+- **One fixed client id.** IBKR only lets the API client that placed an order change or cancel it (another client
+  gets "OrderId … not found", seen in the paper tests). Jarvis always connects with the same `client_id`, so after a
+  restart it can still manage its orders. It never changes or cancels his orders.
+- **Leftover exits are cancelled at once.** If the position goes to 0 by any sale that isn't the last Jarvis exit
+  (he sells himself, 1 Dec 15:15), Jarvis cancels every exit it still has on that contract: a lone stop or PT on a
+  flat contract would open a short. If he sells part of it himself, Jarvis cancels exits so its stops never exceed
+  what he holds (PT2's group first, then PT1's; the runner's stop stays).
+- **Never wait inside an IBKR callback.** A wait inside ib_async's event handling froze the paper prototype; all
+  waiting happens in Jarvis's own tasks.
+- **The order status can lag its executions by a few ms**: fills are counted from executions, not the order status.
+- **IBKR down / restarting** (IB Gateway's daily restart; paper TWS also needs its disclaimer accepted after a
+  restart before the API connects): Jarvis retries every few seconds, says "IBKR not connected", refuses entries,
+  and reconciles everything from IBKR's orders, positions and executions when it's back.
+- **QQQ's own price:** the API has no live QQQ stock quote without an extra IBKR subscription; the ATM strike keeps
+  coming from TradingView's QQQ price (as today). Option bid/ask come from IBKR (live) or TradingView.
+- **Stop slippage is accepted:** stops stay plain stop orders (paper: 3 c and 10 c in fast drops).
 - IBKR connected but TradingView down: exits all still work; only the trail switch (needs the bid) waits, using
   IBKR's own option quote if available, and Jarvis says it can't see prices.
 

@@ -1,6 +1,7 @@
-// The entry ticket: CALL / PUT preview, then Confirm (Jarvis places one bracket per contract).
-// Shared by the HUD's Position panel and the small always-on-top window (/ticket), so both run the
-// same code against the same endpoints. Every rule is checked again in the Core and in Node on Confirm.
+// The entry ticket: CALL / PUT preview, then Confirm (Jarvis buys through the IBKR API, then places one
+// target/stop pair per contract). Shared by the HUD's Position panel and the small always-on-top window
+// (/ticket), so both run the same code against the same endpoints. Every rule is checked again on Confirm.
+// Also shows the IBKR connection and the orders of the trade Jarvis is managing there.
 (function () {
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -47,7 +48,9 @@
       parts.card = el("div");
       parts.err = el("div", "t-err");
       parts.msg = el("div", "t-msg");
-      box.append(parts.quotes, row, parts.card, parts.err, parts.msg);
+      parts.ibkr = el("div", "t-ibkr");
+      parts.orders = el("div", "t-orders");
+      box.append(parts.ibkr, parts.quotes, row, parts.card, parts.err, parts.msg, parts.orders);
     }
 
     function show(t) {
@@ -83,16 +86,38 @@
       }));
     }
 
+    function ibkr(st) {
+      const ib = st.ibkr || {}, link = ib.link || {};
+      const up = link.state === "up" && link.account_ok;
+      parts.ibkr.className = "t-ibkr " + (up ? "up" : "down");
+      parts.ibkr.textContent = link.state === "off" ? "IBKR off"
+        : up ? "IBKR ● connected" : `IBKR not connected${link.why ? " (" + link.why + ")" : ""}`;
+      const os = ib.state === "managing" || ib.state === "entering" ? (ib.orders || []) : [];
+      const rows = os.map((o) => {
+        const r = el("div", "t-order");
+        const price = o.type === "TRAIL" ? (ib.trail_est != null ? "≈" + px(ib.trail_est) : "trail") : px(o.price);
+        r.append(el("span", "n", o.role), el("span", "p", price), el("span", "s", o.status || ""));
+        return r;
+      });
+      if (ib.state === "managing" || ib.state === "entering") {
+        rows.unshift(el("div", "t-title", `${ib.state === "entering" ? "Entering" : "Managing"} · ${ib.qty || 0} × ${ib.symbol || ""}`
+          + (ib.avg != null ? ` @ ${px(ib.avg)}` : "")));
+      }
+      parts.orders.replaceChildren(...rows);
+      return up;
+    }
+
     // st: the Core's position status; flat: the account is readable and holds nothing
     return function render(st, flat) {
       if (!built) build(st);
-      const r = st.rules || {};
-      const busy = !flat || r.state === "entering" || r.state === "armed" && r.mode === "split";
+      const r = st.rules || {}, ib = st.ibkr || {};
+      const up = ibkr(st);
+      const busy = !flat || !up || ib.state === "entering" || ib.state === "managing";
       box.hidden = false;
       quotes(st);
       box.querySelectorAll("button, input").forEach((n) => { if (!parts.card.contains(n)) n.disabled = busy; });
       if (busy) close();
-      parts.msg.textContent = r.state === "entering" && flat ? entering(r) : "";
+      parts.msg.textContent = r.state === "entering" && flat ? entering(r) : "";  // (old TradingView entries)
       if (busy && !parts.msg.textContent) parts.err.textContent = "";
     };
   };

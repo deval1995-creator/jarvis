@@ -138,8 +138,9 @@ Driven by IBKR's order and fill events, plus TradingView's bid for the trail sta
 
 **Trail floor:** today's rule is stop = max(+10%, high × 0.90). An IBKR TRAIL alone would start at
 high × 0.90 (+8% at a +20% high). Jarvis sets the TRAIL's initial stop (`trailStopPrice`) to the +10% lock, so it
-starts there and only rises once high × 0.90 passes it. **Not yet tested on paper; first build task proves it.** If
-IBKR ignores it, the switch waits until the bid is at +22.3% (where high × 0.90 = +10%).
+starts there and only rises once high × 0.90 passes it. **Proven on paper 2 Dec 2026:** a TRAIL 10% with its starting
+stop 2% under the bid sold when the bid touched that starting stop (0.47), while a plain 10% trail sat at 0.44.
+(`trail_initial_ok: true`; set false to wait until +22.3% instead.)
 
 Since the API doesn't report the trail's current level, Jarvis computes it (highest bid seen × 0.90, never below the
 floor) for the Ticket window, labelled as an estimate.

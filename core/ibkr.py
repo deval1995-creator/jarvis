@@ -122,7 +122,8 @@ class IbkrLink:
         if not self._qqq(c):
             return
         self._contracts[c.conId] = c
-        self.on_event({"kind": "exec", "exec_id": x.execId, "order_id": x.orderId, "ref": x.orderRef or "",
+        self.on_event({"kind": "exec", "exec_id": x.execId, "order_id": x.orderId, "perm_id": x.permId or None,
+                       "ref": x.orderRef or "",
                        "side": x.side, "qty": float(x.shares), "price": float(x.price), "contract": self._contract(c)})
 
     def _on_order(self, trade) -> None:
@@ -133,7 +134,8 @@ class IbkrLink:
     def _order_dict(self, trade) -> dict:
         o, s = trade.order, trade.orderStatus
         price = o.lmtPrice if o.orderType == "LMT" else o.auxPrice if o.orderType == "STP" else None
-        return {"kind": "order", "order_id": o.orderId, "ref": o.orderRef or "", "con_id": trade.contract.conId,
+        return {"kind": "order", "order_id": o.orderId, "perm_id": o.permId or s.permId or None, "client_id": o.clientId,
+                "ref": o.orderRef or "", "con_id": trade.contract.conId,
                 "action": o.action, "type": o.orderType, "qty": float(o.totalQuantity), "price": _num(price),
                 "status": s.status, "filled": float(s.filled or 0), "remaining": float(s.remaining or 0),
                 "oca": o.ocaGroup or ""}
@@ -163,11 +165,11 @@ class IbkrLink:
             raise RuntimeError(f"IBKR orders are blocked: {self._status['why']}")
         act = action["act"]
         if act in ("modify", "cancel"):
-            trade = next((t for t in ib.openTrades() if t.order.orderId == action["order_id"]), None)
-            if trade is None:
-                raise RuntimeError(f"order {action['order_id']} isn't open")
-            if trade.order.orderRef != "jarvis":
-                raise RuntimeError(f"order {action['order_id']} isn't Jarvis's")
+            trade = next((t for t in ib.openTrades() if t.order.orderId == action["order_id"]
+                          and t.order.orderRef == "jarvis"), None)
+            if trade is None:  # filled or cancelled already (a race with IBKR): nothing to do, nothing to report
+                log.info("ibkr: %s of order %s: already done", act, action["order_id"])
+                return
             if act == "cancel":
                 ib.cancelOrder(trade.order)
             else:
@@ -224,6 +226,7 @@ class IbkrLink:
                            "avg_cost": float(p.avgCost) / 100} for p in ib.positions()
                           if self._qqq(p.contract) and p.account == acct],
             "execs": [{"kind": "exec", "exec_id": f.execution.execId, "order_id": f.execution.orderId,
+                       "perm_id": f.execution.permId or None,
                        "ref": f.execution.orderRef or "", "side": f.execution.side, "qty": float(f.execution.shares),
                        "price": float(f.execution.price), "contract": self._contract(f.contract)}
                       for f in fills if self._qqq(f.contract)],

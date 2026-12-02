@@ -43,8 +43,10 @@ def ex(side, qty, price, order_id, ref="", exec_id=None, con=CON):
             "side": side, "qty": qty, "price": price}
 
 
-def order(order_id, action, typ, qty, status, ref="", price=None, filled=0, remaining=None, oca="", con_id=111):
-    return {"kind": "order", "order_id": order_id, "ref": ref, "con_id": con_id, "action": action, "type": typ,
+def order(order_id, action, typ, qty, status, ref="", price=None, filled=0, remaining=None, oca="", con_id=111,
+          perm_id=None):
+    return {"kind": "order", "order_id": order_id, "perm_id": perm_id, "client_id": 7 if ref == "jarvis" else 0,
+            "ref": ref, "con_id": con_id, "action": action, "type": typ,
             "qty": qty, "price": price, "status": status, "filled": filled,
             "remaining": qty - filled if remaining is None else remaining, "oca": oca}
 
@@ -66,7 +68,7 @@ def placed_all(t, acts, first_id=100):
 def entered(t, qty=3, fill=2.64):
     acts, _ = t.enter({"contract": dict(CON, con_id=None), "qty": qty, "stop_pct": 0.15, "req": "r1"}, NOW)
     t.on_event({"kind": "placed", "key": acts[0]["key"], "order_id": 50, "con_id": 111}, NOW)
-    acts, evs = t.on_event(ex("BOT", qty, fill, 50, ref="jarvis"), NOW + 0.2)
+    acts, evs = t.on_event(ex("BOT", qty, fill, 50, ref="jarvis", exec_id="x-buy"), NOW + 0.2)
     return acts, evs
 
 
@@ -383,3 +385,190 @@ def test_link_down_mid_trade_warns():
     assert evs and evs[0]["level"] == "warn" and "still working" in evs[0]["text"]
     _, evs = t.on_event({"kind": "link", "state": "up", "account_ok": True, "why": ""}, NOW + 9)
     assert evs and "back" in evs[0]["text"]
+
+
+# ---------- final review: regressions (each a sequence that left more stops than contracts, or none) ----------
+
+import json  # noqa: E402
+
+
+def stops_sent(acts):
+    return [a for a in places(acts) if a["type"] in ("STP", "TRAIL")]
+
+
+def test_c1_cancel_confirmation_202_is_not_a_reject():
+    t, ids = managed()
+    t.on_event(ex("SLD", 1, 2.80, 777), NOW + 60)  # his partial sale: PT2 + stopB cancelled by Jarvis
+    out = []
+    for r in ("PT2", "stopB"):
+        out += t.on_event(order(ids[r], "SELL", "X", 1, "Cancelled", ref="jarvis"), NOW + 60.1)[0]
+        out += t.on_event({"kind": "error", "order_id": ids[r], "code": 202, "text": "Order Canceled - reason:"}, NOW + 60.1)[0]
+    out += t.on_event({"kind": "error", "order_id": ids["stopA"], "code": 161, "text": "not cancellable"}, NOW + 61)[0]
+    assert places(out) == []
+
+
+def test_c1_warning_codes_dont_replace_a_live_order():
+    t, ids = managed()
+    for code in (110, 321, 399, 404, 434):
+        acts, _ = t.on_event({"kind": "error", "order_id": ids["stopA"], "code": code, "text": "warning"}, NOW + 5)
+        assert places(acts) == []
+    assert t.trade["exits"]["stopA"]["status"] not in ("gone", "Cancelled")
+
+
+def restart(t, snap_orders, positions, execs, now=NOW + 100):
+    data = json.loads(json.dumps(t.store.data))
+    again = IbkrTrader(cfg(), Store(data))
+    again.on_event({"kind": "link", "state": "up", "account_ok": True, "why": ""}, now)
+    return again, again.reconcile(snapshot(snap_orders, positions, execs), now)
+
+
+def live_orders(ids, roles):
+    return [order(ids[r], "SELL", "LMT" if r.startswith("PT") else "STP", 1, "PreSubmitted", ref="jarvis") for r in roles]
+
+
+def test_c2_restart_does_not_replay_counted_execs():
+    t, ids = managed()
+    t.store = Store()
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis", exec_id="x-pt1"), NOW + 60)
+    t._save()
+    pos = [{"kind": "position", "contract": CON, "qty": 2, "avg_cost": 2.64}]
+    execs = [ex("BOT", 3, 2.64, 50, ref="jarvis", exec_id="x-buy"), ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis", exec_id="x-pt1")]
+    again, (acts, evs) = restart(t, live_orders(ids, ("PT2", "stopB", "runner")), pos, execs)
+    assert places(acts) == [] and again.trade["held"] == 2 and not any("You're in" in e["text"] for e in evs)
+
+
+def test_c2_restart_after_pt2_keeps_the_runner():
+    t, ids = managed(trail_initial_ok=False)
+    t.store = Store()
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis", exec_id="x-pt1"), NOW + 60)
+    t.on_event(ex("SLD", 1, 3.17, ids["PT2"], ref="jarvis", exec_id="x-pt2"), NOW + 70)
+    t._save()
+    pos = [{"kind": "position", "contract": CON, "qty": 1, "avg_cost": 2.64}]
+    execs = [ex("BOT", 3, 2.64, 50, ref="jarvis", exec_id="x-buy"),
+             ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis", exec_id="x-pt1"),
+             ex("SLD", 1, 3.17, ids["PT2"], ref="jarvis", exec_id="x-pt2")]
+    again, (acts, evs) = restart(t, live_orders(ids, ("runner",)), pos, execs)
+    assert again.active() and again.trade["held"] == 1 and not acts_of(acts, "cancel")
+    assert not any(e["title"] == "Closed" for e in evs)
+
+
+def test_c3_position_drop_without_an_exec_cancels_the_leftovers():
+    t, ids = managed()
+    t.on_event({"kind": "position", "contract": CON, "qty": 0, "avg_cost": 0}, NOW + 60)  # he sold 3; no exec reached us
+    acts, _ = t.tick(NOW + 63)
+    assert sorted(a["order_id"] for a in acts_of(acts, "cancel")) == sorted(ids.values()) and not t.active()
+
+
+def test_c3_position_partial_drop_shrinks():
+    t, ids = managed()
+    t.on_event({"kind": "position", "contract": CON, "qty": 2, "avg_cost": 2.64}, NOW + 60)
+    acts, _ = t.tick(NOW + 63)
+    assert sorted(a["order_id"] for a in acts_of(acts, "cancel")) == sorted([ids["PT2"], ids["stopB"]])
+
+
+def test_c3_position_drop_explained_by_its_exec_does_nothing_more():
+    t, ids = managed()
+    t.on_event({"kind": "position", "contract": CON, "qty": 2, "avg_cost": 2.64}, NOW + 60)
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60.2)
+    acts, _ = t.tick(NOW + 63)
+    assert acts_of(acts, "cancel") == []
+
+
+def test_c3_reconcile_absent_position_means_flat():
+    t, ids = managed()
+    t.store = Store()
+    t._save()
+    again, (acts, _) = restart(t, live_orders(ids, list(ids.keys())), [], [])
+    assert sorted(a["order_id"] for a in acts_of(acts, "cancel")) == sorted(ids.values())
+    assert places(acts) == [] and not again.active()
+
+
+def test_c4_late_entry_fill_covers_only_the_extra_contract():
+    t = trader()
+    acts, _ = t.enter({"contract": dict(CON, con_id=None), "qty": 3, "stop_pct": 0.15, "req": "r1"}, NOW)
+    t.on_event({"kind": "placed", "key": acts[0]["key"], "order_id": 50, "con_id": 111}, NOW)
+    t.on_event(ex("BOT", 2, 2.64, 50, ref="jarvis"), NOW + 0.2)
+    first, _ = t.tick(NOW + 5.1)
+    assert len(stops_sent(first)) == 2
+    late, evs = t.on_event(ex("BOT", 1, 2.65, 50, ref="jarvis"), NOW + 5.2)
+    assert [a["type"] for a in places(late)] == ["STP"] and t.trade["held"] == 3 and evs
+
+
+def test_i1_time_exit_during_a_trail_switch_sells_once_and_places_no_trail():
+    t, ids = managed(trail_initial_ok=True)
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), at(15, 29, 50))
+    t.on_event(ex("SLD", 1, 3.17, ids["PT2"], ref="jarvis"), at(15, 29, 59))  # runner cancel sent (switching)
+    for r in ("stopA", "stopB"):  # IBKR's own OCA cancels after PT1 / PT2
+        t.on_event(order(ids[r], "SELL", "STP", 1, "Cancelled", ref="jarvis"), at(15, 29, 59))
+    out = list(t.tick(at(15, 30))[0])
+    out += t.on_event(order(ids["runner"], "SELL", "STP", 1, "Cancelled", ref="jarvis"), at(15, 30) + 0.5)[0]
+    out += t.tick(at(15, 30, 1))[0]
+    assert [a for a in places(out) if a["type"] == "TRAIL"] == []
+    assert [a["qty"] for a in acts_of(out, "sell_mkt")] == [1]
+
+
+def test_i2_entry_kept_until_its_cancel_is_confirmed():
+    t = trader()
+    acts, _ = t.enter({"contract": dict(CON, con_id=None), "qty": 3, "stop_pct": 0.15, "req": "r1"}, NOW)
+    t.on_event({"kind": "placed", "key": acts[0]["key"], "order_id": 50, "con_id": 111}, NOW)
+    acts, _ = t.tick(NOW + 5.1)
+    assert acts_of(acts, "cancel") and t.active()
+    late, _ = t.on_event(ex("BOT", 3, 2.64, 50, ref="jarvis"), NOW + 5.3)  # filled before the cancel landed
+    assert len(places(late)) == 5
+
+
+def test_i2_cancelled_entry_clears_on_ibkr_confirmation():
+    t = trader()
+    acts, _ = t.enter({"contract": dict(CON, con_id=None), "qty": 3, "stop_pct": 0.15, "req": "r1"}, NOW)
+    t.on_event({"kind": "placed", "key": acts[0]["key"], "order_id": 50, "con_id": 111}, NOW)
+    t.tick(NOW + 5.1)
+    _, evs = t.on_event(order(50, "BUY", "MKT", 3, "Cancelled", ref="jarvis"), NOW + 5.4)
+    assert not t.active() and any("didn't fill" in e["text"] for e in evs)
+
+
+def test_i2_restart_with_unacked_buy_matches_its_exec_by_contract():
+    store = Store()
+    t = trader(store)
+    t.enter({"contract": dict(CON, con_id=None), "qty": 3, "stop_pct": 0.15, "req": "r1"}, NOW)  # no "placed" yet
+    again = IbkrTrader(cfg(), Store(json.loads(json.dumps(store.data))))
+    acts, _ = again.reconcile(snapshot([], [{"kind": "position", "contract": CON, "qty": 3, "avg_cost": 2.64}],
+                                       [ex("BOT", 3, 2.64, 50, ref="jarvis", exec_id="x-b")]), NOW + 30)
+    assert len(places(acts)) == 5
+
+
+def test_i4_his_orders_are_kept_apart():
+    t = trader()
+    t.on_event(order(0, "SELL", "STP", 3, "PreSubmitted", price=0.45, perm_id=9001), NOW)  # his bracket stop
+    t.on_event(order(0, "BUY", "MKT", 3, "Filled", filled=3, perm_id=9000), NOW)            # his buy, same order id 0
+    acts, _ = t.on_event(ex("BOT", 3, 0.56, 0), NOW)
+    assert places(acts) == []  # his own stop is there: his trade
+
+
+def test_i4_his_order_with_a_jarvis_id_is_not_a_jarvis_order():
+    t, ids = managed()
+    acts, evs = t.on_event(order(ids["stopA"], "SELL", "STP", 1, "PreSubmitted", ref="", price=1.00, perm_id=5555), NOW + 9)
+    assert evs == [] and t.trade["exits"]["stopA"].get("his") is None
+
+
+def test_i5_rejected_then_retried_exit_is_not_a_missing_stop():
+    t, ids = managed()
+    t.on_event(order(ids["stopA"], "SELL", "STP", 1, "Cancelled", ref="jarvis"), NOW + 1)
+    acts, _ = t.on_event({"kind": "error", "order_id": ids["stopA"], "code": 201, "text": "Order rejected"}, NOW + 1)
+    assert [a["role"] for a in places(acts)] == ["stopA"]
+    assert t.tick(NOW + 5)[1] == []
+
+
+def test_i6_a_trade_from_an_earlier_day_is_dropped():
+    old = dict(CON, expiry="20261130")
+    t = trader(Store())
+    t.on_event(ex("BOT", 3, 0.56, 900, con=old), NOW - 86400)
+    data = json.loads(json.dumps(t.store.data))
+    again = IbkrTrader(cfg(), Store(data))
+    acts, _ = again.reconcile(snapshot(), NOW)
+    assert not again.active() and places(acts) == []
+
+
+def test_i7_his_extra_buy_counts_in_held():
+    t, ids = managed()
+    acts, evs = t.on_event(ex("BOT", 1, 2.70, 0), NOW + 30)
+    assert places(acts) == [] and t.trade["held"] == 4 and evs

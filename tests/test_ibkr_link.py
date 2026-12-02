@@ -165,7 +165,7 @@ def test_callbacks_only_enqueue():
     fill = Fill(contract=qqq(), execution=Execution(execId="x1", orderId=5, side="BOT", shares=3, price=2.64,
                                                     orderRef="", acctNumber="DU111"), commissionReport=None, time=None)
     fake.execDetailsEvent.emit(None, fill)  # synchronous: the dict is there the moment the callback returns
-    assert events == [{"kind": "exec", "exec_id": "x1", "order_id": 5, "ref": "", "side": "BOT", "qty": 3.0,
+    assert events == [{"kind": "exec", "exec_id": "x1", "order_id": 5, "perm_id": None, "ref": "", "side": "BOT", "qty": 3.0,
                        "price": 2.64, "contract": {"con_id": 111, "expiry": "20261201", "right": "C", "strike": 664.0}}]
     spy = Option("SPY", "20261201", 600.0, "C", "SMART", conId=9)
     fake.execDetailsEvent.emit(None, Fill(contract=spy, execution=Execution(execId="x2", side="BOT", shares=1, price=1,
@@ -181,10 +181,11 @@ def test_cancel_refuses_orders_not_ours():
         await link.connect_once()
         his = Order(orderId=77, action="SELL", orderType="STP", totalQuantity=3, auxPrice=2.0, orderRef="")
         fake.trades.append(Trade(contract=qqq(), order=his, orderStatus=OrderStatus(orderId=77, status="PreSubmitted")))
-        with pytest.raises(RuntimeError):
-            await link.execute({"act": "cancel", "key": "c", "order_id": 77})
+        await link.execute({"act": "cancel", "key": "c", "order_id": 77})  # his: skipped (quietly)
+        await link.execute({"act": "cancel", "key": "d", "order_id": 999})  # already done: nothing to do, no alarm
+        await link.execute({"act": "modify", "key": "e", "order_id": 999, "price": 2.0})
     asyncio.run(go())
-    assert fake.cancelled == []
+    assert fake.cancelled == [] and fake.placed == []
 
 
 def test_reconnect_emits_link_down_then_up():

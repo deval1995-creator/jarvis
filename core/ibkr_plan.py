@@ -63,7 +63,8 @@ def shrink_to(held: float, exits: list[dict]) -> list[str]:
     stops = sum(1 for e in exits if e["type"] in STOPS)
     have = {e["role"] for e in exits}
     out = []
-    for group in (("PT2", "stopB"), ("PT1", "stopA"), ("runner", "trail")):
+    extras = tuple(r for r in sorted(have) if r.startswith("extra"))
+    for group in tuple((r,) for r in extras) + (("PT2", "stopB"), ("PT1", "stopA"), ("runner", "trail")):
         if stops <= held:
             break
         drop = [r for r in group if r in have]

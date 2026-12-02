@@ -19,14 +19,15 @@ import itertools
 import logging
 from datetime import datetime
 
-from core.ibkr_plan import exit_orders, protect_decision
+from core.ibkr_plan import exit_orders, protect_decision, trail_switch_due
 from core.scheduler import ET
-from core.trade_rules import event
+from core.trade_rules import event, exit_dt, up
 
 log = logging.getLogger("core.trades")
 
 LIVE = ("PendingSubmit", "PreSubmitted", "Submitted", "ApiPending")
 DONE = ("Filled", "Cancelled", "ApiCancelled", "Inactive")
+GONE = DONE + ("gone",)
 REJECT_CODES = (201, 202, 203, 110, 135, 161, 163, 200, 321, 399, 404, 434, 10006)
 
 
@@ -111,10 +112,21 @@ class IbkrTrader:
         return [], []
 
     def on_bid(self, con_id: int, bid: float, now: float) -> tuple[list[dict], list[dict]]:
+        """The option's bid (TradingView, or IBKR's own quote): tracks the high and starts the trail when due."""
+        t = self.trade
+        if not t or t["phase"] != "managing" or t["contract"].get("con_id") != con_id or not bid or bid <= 0:
+            return [], []
+        t["high"] = max(t["high"], bid)
+        sold = {r for r, e in t["exits"].items() if e["status"] == "Filled"}
+        eligible = (t["n"] == 2 and "PT1" in sold) or (t["n"] == 3 and "PT2" in sold)
+        if t["trail"] is None and eligible and trail_switch_due(t["avg"], t["high"], self.cfg):
+            return self._start_trail()
         return [], []
 
     def tick(self, now: float) -> tuple[list[dict], list[dict]]:
         t = self.trade
+        if t and t["phase"] == "managing":
+            return self._time_exit(now)
         if not t or t["phase"] != "entering" or not self._up():
             return [], []
         b = t["buy"]
@@ -172,10 +184,20 @@ class IbkrTrader:
             t["buy"]["filled"] = max(t["buy"]["filled"], ev["filled"])
             return [], []
         role = self._role(ev["order_id"])
-        if role:
-            t["exits"][role]["status"] = ev["status"]
-            self._save()
-        return [], []
+        if not role:
+            return [], []
+        t["exits"][role]["status"] = ev["status"]
+        acts, evs = [], []
+        if ev["status"] in DONE and ev["status"] != "Filled":
+            if role == "runner" and t["trail"] == "switching":
+                a, e = self._place_trail()
+                acts += a
+                evs += e
+            a, e = self._time_exit(now)
+            acts += a
+            evs += e
+        self._save()
+        return acts, evs
 
     def _on_exec(self, ev: dict, now: float):
         c, t = ev["contract"], self.trade
@@ -183,6 +205,100 @@ class IbkrTrader:
             if t and t["buy"] and ev["order_id"] == t["buy"]["order_id"]:
                 return self._ticket_fill(ev, now)
             return self._his_buy(ev, now)
+        if t and t["phase"] in ("managing", "entering") and ev["contract"]["con_id"] == t["contract"].get("con_id"):
+            return self._sold(ev, now)
+        return [], []
+
+    def _sold(self, ev: dict, now: float):
+        t = self.trade
+        qty, price = ev["qty"], ev["price"]
+        t["held"] = max(0.0, t["held"] - qty)
+        t["sold"].append((qty, price))
+        role = self._role(ev["order_id"]) if ev["ref"] == "jarvis" else None
+        if role:
+            t["exits"][role]["status"] = "Filled"
+        if t["held"] <= 0:
+            return self._closed()
+        acts, evs = [], []
+        if role == "PT1":
+            be = up(t["avg"] + self.cfg["be_offset"], self.cfg["tick"])
+            for r in ("stopB", "runner"):
+                acts += self._raise(r, be)
+            t["be"] = True
+            evs.append(event("PT1", f"PT1 sold 1 at {price:.2f}; stops to {be:.2f}."))
+        elif role == "PT2":
+            t["high"] = max(t["high"], price)
+            if self.ib["trail_initial_ok"]:
+                a, _ = self._start_trail()
+                acts += a
+                evs.append(event("PT2", f"PT2 sold 1 at {price:.2f}; handing the runner to an IBKR trail."))
+            else:
+                lock = up(t["avg"] * (1 + self.cfg["lock"]), self.cfg["tick"])
+                acts += self._raise("runner", lock)
+                evs.append(event("PT2", f"PT2 sold 1 at {price:.2f}; runner's stop to {lock:.2f}."))
+        self._save()
+        return acts, evs
+
+    def _closed(self):
+        t = self.trade
+        pnl = sum((p - t["avg"]) * q for q, p in t["sold"]) * 100 if t["avg"] else 0.0
+        q = sum(q for q, _ in t["sold"])
+        sign = "+" if pnl >= 0 else "-"
+        text = f"Closed: {q:g} {name_of(t['contract'])}, {sign}${abs(pnl):.0f}."
+        live = [e for e in t["exits"].values() if e["status"] not in GONE and e["order_id"] is not None]
+        acts = [{"act": "cancel", "key": f"{t['id']}-left-{next(self._seq)}", "order_id": e["order_id"]} for e in live]
+        self.trade = None
+        self._save()
+        return acts, [event("Closed", text)]
+
+    def _raise(self, role: str, price: float) -> list[dict]:
+        """Move a live Jarvis stop up to price (never down)."""
+        e = self._x(role)
+        if not e or e["type"] != "STP" or e["status"] in GONE or e["order_id"] is None or e.get("his"):
+            return []
+        if price <= (e["price"] or 0) + 1e-9:
+            return []
+        e["price"] = price
+        return [{"act": "modify", "key": f"{self.trade['id']}-{role}-mod-{next(self._seq)}", "order_id": e["order_id"],
+                 "price": price}]
+
+    def _start_trail(self):
+        """Cancel the runner's stop; the trail is placed once IBKR confirms it's gone (a TRAIL in the same OCA group
+        would be cancelled with it, and IBKR won't turn a STP into a TRAIL)."""
+        t = self.trade
+        e = self._x("runner")
+        if not e or e["status"] in GONE or e["order_id"] is None or t["trail"] is not None:
+            return [], []
+        t["trail"] = "switching"
+        return [{"act": "cancel", "key": f"{t['id']}-runner-cancel-{next(self._seq)}", "order_id": e["order_id"]}], []
+
+    def _place_trail(self):
+        t = self.trade
+        floor = up(t["avg"] * (1 + self.cfg["lock"]), self.cfg["tick"])
+        o = {"act": "place", "role": "trail", "type": "TRAIL", "qty": 1, "price": None,
+             "trail_pct": round(self.cfg["trail_wide"] * 100, 4),
+             "trail_stop": floor if self.ib["trail_initial_ok"] else None, "oca": t["id"] + "D"}
+        t["trail"] = "on"
+        return [self._exit_action(o)], [event("Trailing", f"Runner trailing at IBKR, 10% under the high (floor {floor:.2f}).")]
+
+    def _time_exit(self, now: float):
+        """At the time exit: cancel every live exit, then (once they're all gone) sell what's held at market, once."""
+        t = self.trade
+        x = exit_dt(self.cfg, now)
+        if not t or t["phase"] != "managing" or (t["time_exit"] is None and (x is None or now < x.timestamp())):
+            return [], []
+        live = [e for e in t["exits"].values() if e["status"] not in GONE and e["order_id"] is not None and e["type"] != "MKT"]
+        if t["time_exit"] is None:
+            t["time_exit"] = "cancelling"
+            self._save()
+            acts = [{"act": "cancel", "key": f"{t['id']}-tx-{next(self._seq)}", "order_id": e["order_id"]} for e in live]
+            return acts, [event("Time exit", f"Sir, it's {x:%H:%M}: closing your {t['held']:g} {name_of(t['contract'])}.")]
+        if t["time_exit"] == "cancelling" and not live and t["held"] > 0:
+            t["time_exit"] = "selling"
+            o = {"act": "sell_mkt", "role": "exit", "type": "MKT", "qty": int(t["held"]), "price": None, "oca": ""}
+            a = self._exit_action(o)
+            self._save()
+            return [{"act": "sell_mkt", "key": a["key"], "con_id": a["con_id"], "qty": a["qty"]}], []
         return [], []
 
     def _ticket_fill(self, ev: dict, now: float):
@@ -311,7 +427,11 @@ class IbkrTrader:
         return c.get("expiry") == datetime.fromtimestamp(now, ET).strftime("%Y%m%d")
 
     def _trail_est(self):
-        return None
+        t = self.trade
+        if not t or t.get("trail") != "on" or not t.get("avg"):
+            return None
+        floor = up(t["avg"] * (1 + self.cfg["lock"]), self.cfg["tick"])
+        return round(max(floor, t["high"] * (1 - self.cfg["trail_wide"])), 2)
 
     def _save(self) -> None:
         if self.store is not None:

@@ -178,3 +178,109 @@ def test_auto_protect_only_todays_expiry():
     t = trader()
     old = dict(CON, con_id=222, expiry="20261130")
     assert places(t.on_event(ex("BOT", 3, 0.56, 900, con=old), NOW)[0]) == []
+
+
+# ---------- Task 4: management ----------
+
+def managed(qty=3, fill=2.64, **ibkr):
+    t = trader(**ibkr)
+    acts, _ = entered(t, qty, fill)
+    ids = placed_all(t, acts)
+    for role, oid in ids.items():
+        e = next(a for a in acts if a.get("role") == role)
+        t.on_event(order(oid, "SELL", e["type"], 1, "Submitted" if e["type"] == "LMT" else "PreSubmitted",
+                         ref="jarvis", price=e["price"], oca=e["oca"]), NOW + 0.5)
+    return t, ids
+
+
+def acts_of(acts, kind):
+    return [a for a in acts if a["act"] == kind]
+
+
+def test_pt1_fill_raises_other_stops_to_break_even():
+    t, ids = managed()
+    acts, evs = t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    mods = {a["order_id"]: a["price"] for a in acts_of(acts, "modify")}
+    assert mods == {ids["stopB"]: 2.67, ids["runner"]: 2.67}
+    assert any("PT1 sold 1 at 2.91" in e["text"] and "2.67" in e["text"] for e in evs)
+
+
+def test_pt2_fill_switches_runner_to_trail():
+    t, ids = managed(trail_initial_ok=True)
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    acts, _ = t.on_event(ex("SLD", 1, 3.17, ids["PT2"], ref="jarvis"), NOW + 120)
+    assert acts_of(acts, "cancel") == [{"act": "cancel", "key": acts_of(acts, "cancel")[0]["key"], "order_id": ids["runner"]}]
+    assert places(acts) == []  # the trail only after IBKR confirms the stop is gone
+    acts, evs = t.on_event(order(ids["runner"], "SELL", "STP", 1, "Cancelled", ref="jarvis", price=2.67), NOW + 120.1)
+    p = places(acts)
+    assert len(p) == 1 and p[0]["type"] == "TRAIL" and p[0]["trail_pct"] == 10 and p[0]["trail_stop"] == 2.91
+    assert p[0]["oca"].endswith("D") and any("trailing at IBKR" in e["text"] for e in evs)
+
+
+def test_pt2_without_proven_trail_floor_locks_then_waits_for_the_bid():
+    t, ids = managed(trail_initial_ok=False)
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    acts, _ = t.on_event(ex("SLD", 1, 3.17, ids["PT2"], ref="jarvis"), NOW + 120)
+    assert {a["order_id"]: a["price"] for a in acts_of(acts, "modify")} == {ids["runner"]: 2.91}  # +10% lock
+    assert acts_of(t.on_bid(111, 3.22, NOW + 130)[0], "cancel") == []
+    assert acts_of(t.on_bid(111, 3.23, NOW + 131)[0], "cancel")  # 3.23 x 0.90 >= 2.91: the trail starts at the lock
+
+
+def test_two_contracts_switch_on_bid():
+    t, ids = managed(qty=2, trail_initial_ok=True)
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    assert acts_of(t.on_bid(111, 3.16, NOW + 70)[0], "cancel") == []
+    acts, _ = t.on_bid(111, 3.17, NOW + 71)
+    assert [a["order_id"] for a in acts_of(acts, "cancel")] == [ids["runner"]]
+    assert acts_of(t.on_bid(111, 3.30, NOW + 72)[0], "cancel") == []  # once
+
+
+def test_trail_estimate():
+    t, ids = managed(trail_initial_ok=True)
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    t.on_event(ex("SLD", 1, 3.17, ids["PT2"], ref="jarvis"), NOW + 120)
+    acts, _ = t.on_event(order(ids["runner"], "SELL", "STP", 1, "Cancelled", ref="jarvis"), NOW + 120.1)
+    t.on_event({"kind": "placed", "key": places(acts)[0]["key"], "order_id": 400, "con_id": 111}, NOW + 120.2)
+    t.on_bid(111, 3.20, NOW + 121)
+    assert t.public()["trail_est"] == 2.91  # 3.20 x 0.90 = 2.88: the floor
+    t.on_bid(111, 3.50, NOW + 122)
+    assert t.public()["trail_est"] == 3.15
+
+
+def test_stop_out_all_then_flat_announces_result():
+    t, ids = managed()
+    out, evs = [], []
+    for r in ("stopA", "stopB", "runner"):
+        a, e = t.on_event(ex("SLD", 1, 2.25, ids[r], ref="jarvis"), NOW + 90)
+        out += a
+        evs += e
+    assert {a["act"] for a in out} <= {"cancel"} and not t.active()  # only belt-and-braces cancels of the PTs
+    assert sorted(a["order_id"] for a in out) == sorted([ids["PT1"], ids["PT2"]])
+    assert any(e["title"] == "Closed" and "-$117" in e["text"] for e in evs)
+
+
+def test_time_exit_cancels_then_sells_once():
+    t, ids = managed()
+    acts, _ = t.tick(at(15, 30))
+    assert sorted(a["order_id"] for a in acts_of(acts, "cancel")) == sorted(ids.values())
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), at(15, 30, 1))  # PT1 filled before its cancel landed
+    sells = []
+    for r in ("stopA", "PT2", "stopB", "runner"):
+        sells += acts_of(t.on_event(order(ids[r], "SELL", "X", 1, "Cancelled", ref="jarvis"), at(15, 30, 1))[0], "sell_mkt")
+    sells += acts_of(t.tick(at(15, 30, 2))[0], "sell_mkt")
+    assert len(sells) == 1 and sells[0]["qty"] == 2
+
+
+def test_already_filled_error_is_a_fill():
+    t, ids = managed()
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    acts, evs = t.on_event({"kind": "error", "order_id": ids["stopB"], "code": 104, "text": "Cannot modify a filled order"},
+                           NOW + 61)
+    assert acts == [] and evs == []
+
+
+def test_stops_only_move_up():
+    t, ids = managed()
+    t.trade["exits"]["runner"]["price"] = 3.00  # e.g. already locked higher
+    acts, _ = t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    assert ids["runner"] not in [a["order_id"] for a in acts_of(acts, "modify")]

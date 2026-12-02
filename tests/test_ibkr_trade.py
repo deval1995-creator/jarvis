@@ -284,3 +284,102 @@ def test_stops_only_move_up():
     t.trade["exits"]["runner"]["price"] = 3.00  # e.g. already locked higher
     acts, _ = t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
     assert ids["runner"] not in [a["order_id"] for a in acts_of(acts, "modify")]
+
+
+# ---------- Task 5: his changes, leftovers, restart ----------
+
+def test_his_full_sale_cancels_leftover_exits():
+    t, ids = managed()
+    acts, evs = t.on_event(ex("SLD", 3, 2.80, 777), NOW + 60)
+    assert sorted(a["order_id"] for a in acts_of(acts, "cancel")) == sorted(ids.values()) and not t.active()
+    assert places(acts) == [] and evs
+
+
+def test_his_partial_sale_shrinks_exits():
+    t, ids = managed()
+    acts, evs = t.on_event(ex("SLD", 1, 2.80, 777), NOW + 60)
+    assert sorted(a["order_id"] for a in acts_of(acts, "cancel")) == sorted([ids["PT2"], ids["stopB"]])
+    assert places(acts) == [] and any("cancelled" in e["text"] for e in evs)
+    acts, _ = t.on_event(ex("SLD", 1, 2.80, 778), NOW + 70)
+    assert sorted(a["order_id"] for a in acts_of(acts, "cancel")) == sorted([ids["PT1"], ids["stopA"]])
+
+
+def test_his_change_to_a_jarvis_order_steps_back():
+    t, ids = managed()
+    acts, evs = t.on_event(order(ids["runner"], "SELL", "STP", 1, "PreSubmitted", ref="jarvis", price=2.10), NOW + 30)
+    assert acts == [] and any("moved" in e["text"] for e in evs)
+    acts, _ = t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    assert ids["runner"] not in [a["order_id"] for a in acts_of(acts, "modify")]  # his now
+
+
+def test_our_own_modify_is_not_his_change():
+    t, ids = managed()
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)  # stops -> 2.67
+    late = order(ids["runner"], "SELL", "STP", 1, "PreSubmitted", ref="jarvis", price=2.25)  # old price, arriving late
+    _, evs = t.on_event(late, NOW + 60.1)
+    _, evs2 = t.on_event(order(ids["runner"], "SELL", "STP", 1, "PreSubmitted", ref="jarvis", price=2.67), NOW + 60.2)
+    assert evs == [] and evs2 == []
+
+
+def test_his_cancel_of_a_stop_warns():
+    t, ids = managed()
+    t.on_event(order(ids["runner"], "SELL", "STP", 1, "Cancelled", ref="jarvis"), NOW + 30)
+    _, evs = t.tick(NOW + 33)
+    assert any(e["level"] == "warn" and "no stop" in e["text"] for e in evs)
+    assert t.tick(NOW + 40)[1] == []  # said once
+
+
+def test_oca_cancel_after_a_pt_fill_is_not_a_warning():
+    t, ids = managed()
+    t.on_event(order(ids["stopA"], "SELL", "STP", 1, "Cancelled", ref="jarvis"), NOW + 60)  # IBKR: PT1 filled
+    t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60.5)
+    assert t.tick(NOW + 65)[1] == []
+
+
+def snapshot(orders=(), positions=(), execs=()):
+    return {"orders": list(orders), "positions": list(positions), "execs": list(execs)}
+
+
+def test_restart_restores_and_reconciles():
+    store = Store()
+    t, ids = managed()
+    t.store = store
+    t._save()
+    again = IbkrTrader(cfg(), store)
+    again.on_event({"kind": "link", "state": "up", "account_ok": True, "why": ""}, NOW + 100)
+    live = [order(oid, "SELL", "LMT" if r.startswith("PT") else "STP", 1, "PreSubmitted", ref="jarvis") for r, oid in ids.items()]
+    acts, _ = again.reconcile(snapshot(live, [{"kind": "position", "contract": CON, "qty": 3, "avg_cost": 2.64}]), NOW + 100)
+    assert acts == [] and again.active() and again.public()["qty"] == 3
+    gone = [o for o in live if o["order_id"] != ids["runner"]]  # the runner's stop vanished while Jarvis was down
+    acts, _ = IbkrTrader(cfg(), Store(store.data)).reconcile(
+        snapshot(gone, [{"kind": "position", "contract": CON, "qty": 3, "avg_cost": 2.64}]), NOW + 100)
+    assert [a["role"] for a in places(acts)] == ["runner"]
+
+
+def test_reconcile_after_lost_buy_protects_what_filled():
+    store = Store()
+    t = trader(store)
+    acts, _ = t.enter({"contract": dict(CON, con_id=None), "qty": 3, "stop_pct": 0.15, "req": "r1"}, NOW)
+    t.on_event({"kind": "placed", "key": acts[0]["key"], "order_id": 50, "con_id": 111}, NOW)
+    again = IbkrTrader(cfg(), Store(store.data))
+    acts, evs = again.reconcile(snapshot([], [{"kind": "position", "contract": CON, "qty": 3, "avg_cost": 2.65}],
+                                         [ex("BOT", 3, 2.64, 50, ref="jarvis")]), NOW + 30)
+    assert not [a for a in acts if a["act"] == "buy"] and len(places(acts)) == 5
+
+
+def test_reconcile_lost_buy_that_never_filled_clears():
+    store = Store()
+    t = trader(store)
+    acts, _ = t.enter({"contract": dict(CON, con_id=None), "qty": 3, "stop_pct": 0.15, "req": "r1"}, NOW)
+    t.on_event({"kind": "placed", "key": acts[0]["key"], "order_id": 50, "con_id": 111}, NOW)
+    again = IbkrTrader(cfg(), Store(store.data))
+    acts, evs = again.reconcile(snapshot(), NOW + 30)
+    assert acts == [] and not again.active() and evs
+
+
+def test_link_down_mid_trade_warns():
+    t, _ = managed()
+    _, evs = t.on_event({"kind": "link", "state": "down", "account_ok": False, "why": "x"}, NOW + 5)
+    assert evs and evs[0]["level"] == "warn" and "still working" in evs[0]["text"]
+    _, evs = t.on_event({"kind": "link", "state": "up", "account_ok": True, "why": ""}, NOW + 9)
+    assert evs and "back" in evs[0]["text"]

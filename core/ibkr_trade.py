@@ -19,7 +19,7 @@ import itertools
 import logging
 from datetime import datetime
 
-from core.ibkr_plan import exit_orders, protect_decision, trail_switch_due
+from core.ibkr_plan import STOPS, exit_orders, protect_decision, shrink_to, trail_switch_due
 from core.scheduler import ET
 from core.trade_rules import event, exit_dt, up
 
@@ -55,6 +55,7 @@ class IbkrTrader:
             saved = store.load()
             if saved:
                 self.trade = saved
+                self._seq = itertools.count(1000)  # keys made before the restart stay unique
 
     # ---------- public ----------
 
@@ -126,7 +127,9 @@ class IbkrTrader:
     def tick(self, now: float) -> tuple[list[dict], list[dict]]:
         t = self.trade
         if t and t["phase"] == "managing":
-            return self._time_exit(now)
+            a, e = self._his_cancels(now)
+            a2, e2 = self._time_exit(now)
+            return a + a2, e + e2
         if not t or t["phase"] != "entering" or not self._up():
             return [], []
         b = t["buy"]
@@ -135,7 +138,7 @@ class IbkrTrader:
         acts, evs = [], []
         b["cancelled"] = True
         if b["order_id"] is not None and self._live(b["order_id"]):
-            acts.append({"act": "cancel", "key": f"{t['id']}-buy-cancel", "order_id": b["order_id"]})
+            acts.append(self._cancel(b["order_id"], "buy-cancel"))
         if b["filled"] > 0:
             a, e = self._protect(now)
             acts += a
@@ -148,6 +151,70 @@ class IbkrTrader:
                 b["sent_at"] = now
             else:
                 self.trade = None
+        self._save()
+        return acts, evs
+
+    def reconcile(self, snap: dict, now: float) -> tuple[list[dict], list[dict]]:
+        """After a (re)connect or a restart: take IBKR's word for orders, positions and today's executions.
+        Never buys. Fills missed while away are applied; missing stops are put back (never more than held)."""
+        for o in snap.get("orders", []):
+            self.orders[o["order_id"]] = o
+        for p in snap.get("positions", []):
+            self.positions[p["contract"]["con_id"]] = p["qty"]
+        acts, evs = [], []
+        t = self.trade
+        for x in snap.get("execs", []):
+            if not t or x["exec_id"] in self.seen:
+                self.seen.add(x["exec_id"])
+                continue
+            if t["phase"] == "entering" and t["buy"] and x["side"] == "BOT" and x["order_id"] != t["buy"]["order_id"]:
+                self.seen.add(x["exec_id"])
+                continue
+            a, e = self.on_event(x, now)
+            acts += a
+            evs += e
+            t = self.trade
+        t = self.trade
+        if not t:
+            self._save()
+            return acts, evs
+        open_ids = {o["order_id"] for o in snap.get("orders", []) if o["status"] in LIVE}
+        if t["phase"] == "entering":
+            b = t["buy"]
+            if b and b["order_id"] not in open_ids:
+                if b["filled"] > 0:
+                    a, e = self._protect(now)
+                    acts += a
+                    evs += e
+                else:
+                    self.trade = None
+                    evs.append(event("Entry", "Sir, the entry never filled at IBKR; nothing was bought.", "warn"))
+            self._save()
+            return acts, evs
+        cid = t["contract"].get("con_id")
+        if cid in self.positions:
+            t["held"] = float(self.positions[cid])
+        if t["held"] <= 0:
+            a, e = self._closed()
+            return acts + a, evs + e
+        for r, e in t["exits"].items():
+            if e["order_id"] is not None and e["status"] not in GONE and e["order_id"] not in open_ids:
+                e["status"] = "gone"  # filled (its execution came above) or cancelled while Jarvis was away
+        live = [{"role": r, "type": e["type"]} for r, e in t["exits"].items() if e["status"] not in GONE]
+        for r in shrink_to(t["held"], live):
+            acts.append(self._cancel(t["exits"][r]["order_id"], f"shrink-{r}"))
+            t["exits"][r]["status"] = "gone"
+        stops = sum(1 for e in t["exits"].values() if e["status"] not in GONE and e["type"] in STOPS)
+        for r in ("trail", "runner", "stopA", "stopB"):
+            e = t["exits"].get(r)
+            if stops >= t["held"] or not e or e["status"] != "gone" or (r == "runner" and t.get("trail") == "on"):
+                continue
+            o = {"act": "place", "role": r, "type": e["type"], "qty": 1, "price": e["price"],
+                 "trail_pct": e.get("trail_pct"), "trail_stop": e.get("trail_stop"), "oca": e["oca"]}
+            acts.append(self._exit_action(o))
+            stops += 1
+        if acts:
+            evs.append(event("Reconciled", "Sir, I've put back the stops that were missing after the reconnect.", "warn"))
         self._save()
         return acts, evs
 
@@ -186,8 +253,17 @@ class IbkrTrader:
         role = self._role(ev["order_id"])
         if not role:
             return [], []
-        t["exits"][role]["status"] = ev["status"]
+        e = t["exits"][role]
+        e["status"] = ev["status"]
         acts, evs = [], []
+        price = ev.get("price")
+        if (ev["status"] in LIVE and price and e["price"] and not e.get("his") and e["type"] in ("STP", "LMT")
+                and all(abs(price - x) > 0.004 for x in [e["price"]] + e.get("mine", []) + e.get("was", []))):
+            e["his"] = True  # he moved it: his from now on
+            evs.append(event("Your change", f"You moved the {role} to {price:.2f}, sir; I'll leave that order to you."))
+        if ev["status"] in DONE and ev["status"] != "Filled" and ev["order_id"] not in t.get("cancelling", []) \
+                and e["type"] in STOPS:
+            t.setdefault("his_cancel", {})[role] = now
         if ev["status"] in DONE and ev["status"] != "Filled":
             if role == "runner" and t["trail"] == "switching":
                 a, e = self._place_trail()
@@ -220,6 +296,18 @@ class IbkrTrader:
         if t["held"] <= 0:
             return self._closed()
         acts, evs = [], []
+        if role is None:  # his own sale (not a Jarvis exit)
+            live = [{"role": r, "type": e["type"]} for r, e in t["exits"].items() if e["status"] not in GONE
+                    and e["order_id"] is not None]
+            drop = shrink_to(t["held"], live)
+            for r in drop:
+                acts.append(self._cancel(t["exits"][r]["order_id"], f"shrink-{r}"))
+                t["exits"][r]["status"] = "gone"
+            if drop:
+                evs.append(event("Exits trimmed", f"You sold {qty:g}, sir; I've cancelled {' and '.join(drop)} so the stops "
+                                 f"match your {t['held']:g}."))
+            self._save()
+            return acts, evs
         if role == "PT1":
             be = up(t["avg"] + self.cfg["be_offset"], self.cfg["tick"])
             for r in ("stopB", "runner"):
@@ -246,10 +334,15 @@ class IbkrTrader:
         sign = "+" if pnl >= 0 else "-"
         text = f"Closed: {q:g} {name_of(t['contract'])}, {sign}${abs(pnl):.0f}."
         live = [e for e in t["exits"].values() if e["status"] not in GONE and e["order_id"] is not None]
-        acts = [{"act": "cancel", "key": f"{t['id']}-left-{next(self._seq)}", "order_id": e["order_id"]} for e in live]
+        acts = [self._cancel(e["order_id"], "left") for e in live]
         self.trade = None
         self._save()
         return acts, [event("Closed", text)]
+
+    def _cancel(self, order_id: int, why: str) -> dict:
+        t = self.trade
+        t.setdefault("cancelling", []).append(order_id)
+        return {"act": "cancel", "key": f"{t['id']}-{why}-{next(self._seq)}", "order_id": order_id}
 
     def _raise(self, role: str, price: float) -> list[dict]:
         """Move a live Jarvis stop up to price (never down)."""
@@ -259,6 +352,7 @@ class IbkrTrader:
         if price <= (e["price"] or 0) + 1e-9:
             return []
         e["price"] = price
+        e.setdefault("mine", []).append(price)
         return [{"act": "modify", "key": f"{self.trade['id']}-{role}-mod-{next(self._seq)}", "order_id": e["order_id"],
                  "price": price}]
 
@@ -270,7 +364,7 @@ class IbkrTrader:
         if not e or e["status"] in GONE or e["order_id"] is None or t["trail"] is not None:
             return [], []
         t["trail"] = "switching"
-        return [{"act": "cancel", "key": f"{t['id']}-runner-cancel-{next(self._seq)}", "order_id": e["order_id"]}], []
+        return [self._cancel(e["order_id"], "runner-cancel")], []
 
     def _place_trail(self):
         t = self.trade
@@ -280,6 +374,22 @@ class IbkrTrader:
              "trail_stop": floor if self.ib["trail_initial_ok"] else None, "oca": t["id"] + "D"}
         t["trail"] = "on"
         return [self._exit_action(o)], [event("Trailing", f"Runner trailing at IBKR, 10% under the high (floor {floor:.2f}).")]
+
+    def _his_cancels(self, now: float):
+        """A Jarvis stop cancelled, not by Jarvis: an OCA partner's fill explains it; otherwise he cancelled it."""
+        t = self.trade
+        evs = []
+        for role, at in list((t.get("his_cancel") or {}).items()):
+            if now - at < 2.0:
+                continue
+            del t["his_cancel"][role]
+            oca = t["exits"][role]["oca"]
+            if t["time_exit"] or any(e["oca"] == oca and e["status"] == "Filled" for e in t["exits"].values()):
+                continue
+            evs.append(event("No stop", f"Sir, the {role} was cancelled outside Jarvis; one contract has no stop.", "warn"))
+        if evs:
+            self._save()
+        return [], evs
 
     def _time_exit(self, now: float):
         """At the time exit: cancel every live exit, then (once they're all gone) sell what's held at market, once."""
@@ -291,7 +401,7 @@ class IbkrTrader:
         if t["time_exit"] is None:
             t["time_exit"] = "cancelling"
             self._save()
-            acts = [{"act": "cancel", "key": f"{t['id']}-tx-{next(self._seq)}", "order_id": e["order_id"]} for e in live]
+            acts = [self._cancel(e["order_id"], "tx") for e in live]
             return acts, [event("Time exit", f"Sir, it's {x:%H:%M}: closing your {t['held']:g} {name_of(t['contract'])}.")]
         if t["time_exit"] == "cancelling" and not live and t["held"] > 0:
             t["time_exit"] = "selling"
@@ -370,7 +480,7 @@ class IbkrTrader:
         t = self.trade
         key = f"{t['id']}-{o['role']}-{next(self._seq)}"
         t["exits"][o["role"]] = {"key": key, "order_id": None, "type": o["type"], "price": o["price"], "oca": o["oca"],
-                                 "status": "PendingSubmit", "retries": retries,
+                                 "status": "PendingSubmit", "retries": retries, "mine": [o["price"]] if o["price"] else [],
                                  "trail_pct": o.get("trail_pct"), "trail_stop": o.get("trail_stop")}
         return {**o, "key": key, "con_id": t["contract"]["con_id"]}
 

@@ -572,3 +572,11 @@ def test_i7_his_extra_buy_counts_in_held():
     t, ids = managed()
     acts, evs = t.on_event(ex("BOT", 1, 2.70, 0), NOW + 30)
     assert places(acts) == [] and t.trade["held"] == 4 and evs
+
+
+def test_pt1_announcement_says_the_stops_actually_left():
+    t, ids = managed()
+    for r in ("stopB", "runner"):
+        t.trade["exits"][r]["price"] = 3.00  # already above break-even: they stay
+    _, evs = t.on_event(ex("SLD", 1, 2.91, ids["PT1"], ref="jarvis"), NOW + 60)
+    assert any("PT1 sold 1 at 2.91" in e["text"] and "3.00" in e["text"] and "2.67" not in e["text"] for e in evs)

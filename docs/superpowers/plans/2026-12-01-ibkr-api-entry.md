@@ -45,6 +45,7 @@ Events (IbkrLink -> IbkrTrader), every dict has `"kind"`:
 - `{"kind":"exec","exec_id":str,"order_id":int,"ref":str,"contract":Contract,"side":"BOT"|"SLD","qty":float,"price":float}`
 - `{"kind":"position","contract":Contract,"qty":float,"avg_cost":float}` (avg_cost per share, i.e. IBKR avgCost / 100)
 - `{"kind":"error","order_id":int,"code":int,"text":str}`
+- `{"kind":"quote","con_id":int,"bid":float,"ask":float}` (IBKR's own option quote: the fallback when TradingView is down)
 
 Actions (IbkrTrader -> IbkrLink), every dict has `"act"` and `"key"` (unique per order Jarvis sends):
 - `{"act":"buy","key":k,"contract":Contract,"qty":int}` (MKT, DAY)
@@ -147,6 +148,7 @@ Behaviour (one test each):
 - `test_his_change_to_a_jarvis_order_steps_back` (order event with a price Jarvis didn't send -> that order unmanaged, announcement; still never over-covers).
 - `test_restart_restores_and_reconciles` (new IbkrTrader with the same store + reconcile snapshot -> same orders known, no duplicate `place`; an exit missing from IBKR is re-placed only if stops < held).
 - `test_reconcile_after_lost_buy_protects_what_filled` (saved state "buy sent", snapshot shows exec 3 -> exits, no buy).
+- `test_link_down_mid_trade_warns` (link down while managing -> one warn announcement "IBKR disconnected; your exits are still working at IBKR"; link up -> "IBKR back").
 
 - [ ] Tests FAIL, implement, PASS, commit "IBKR trader: his changes, leftovers, restart".
 
@@ -165,6 +167,7 @@ class IbkrLink:
     async def execute(self, action: dict) -> None
     async def snapshot(self) -> dict     # for reconcile
     def tv_symbol(self, contract: dict) -> str   # "OPRA:QQQ261201C664.0"
+    async def watch_quote(self, con_id: int) -> None   # stream IBKR bid/ask as `quote` events
 ```
 
 Tests (one each):
@@ -186,7 +189,7 @@ Tests (one each):
 - Modify: `core/api.py` (construct `IbkrLink(cfg)` + `IbkrTrader(cfg, SettingsStore(conn, IbkrTrader.KEY))`, start `link.run()` task when enabled)
 - Test: `tests/test_trades.py`, `tests/test_trade_entry.py`, `tests/test_api.py`
 
-Tests: `test_confirm_sends_one_ibkr_buy`, `test_ticket_refused_when_ibkr_down`, `test_ruleBook_ignores_ibkr_managed_contract`, `test_tradingview_bid_reaches_trader`, `test_status_includes_ibkr`, `test_ibkr_disabled_ticket_says_so`. Update existing ticket tests to the new entry shape.
+Tests: `test_ibkr_quote_used_when_tradingview_is_down`, `test_confirm_sends_one_ibkr_buy`, `test_ticket_refused_when_ibkr_down`, `test_ruleBook_ignores_ibkr_managed_contract`, `test_tradingview_bid_reaches_trader`, `test_status_includes_ibkr`, `test_ibkr_disabled_ticket_says_so`. Update existing ticket tests to the new entry shape.
 
 - [ ] Tests FAIL, implement, PASS (full suite), commit "Ticket and auto-protect go through IBKR".
 

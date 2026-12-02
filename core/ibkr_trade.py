@@ -377,7 +377,12 @@ class IbkrTrader:
             for r in ("stopB", "runner"):
                 acts += self._raise(r, be)
             t["be"] = True
-            evs.append(event("PT1", f"PT1 sold 1 at {price:.2f}; stops to {be:.2f}."))
+            # say what the stops are now (a stop already above break-even stays where it is)
+            left = sorted({e["price"] for r, e in t["exits"].items() if r in ("stopB", "runner") and e["status"] not in GONE
+                           and e["price"]})
+            where = ", ".join(f"{x:.2f}" for x in left) or f"{be:.2f}"
+            verb = "to" if not left or left == [be] else "at"
+            evs.append(event("PT1", f"PT1 sold 1 at {price:.2f}; stops {verb} {where}."))
         elif role == "PT2":
             t["high"] = max(t["high"], price)
             if self.ib["trail_initial_ok"]:

@@ -155,10 +155,10 @@ paper account.
 
 What you do:
 
-1. Click **CALL** or **PUT**, pick **2** or **3** contracts, and set the stop % (default 15, from
+1. Click **CALL** or **PUT** (always **2** contracts), and set the stop % (default 15, from
    `entry_stop_pct`). Jarvis keeps today's at-the-money QQQ call and put priced (from TradingView), so the card
    appears at once.
-2. Read the confirm card: the contract, the ask, the stop, PT1, PT2 and the risk.
+2. Read the confirm card: the contract, the ask, the stops, target A, target B and the risk.
 3. Click **Confirm** (or Cancel).
 
 Or buy 1-3 contracts yourself, **in one order, with no target or stop**: Jarvis protects them the moment the fill
@@ -175,14 +175,11 @@ What Jarvis does:
 
 - **One BUY at market** for all the contracts (never re-sent; an unclear answer is resolved from IBKR's
   executions, never by buying again).
-- Right after the fill, **1-contract exits in linked groups**, priced from IBKR's fill price:
-  `A {PT1 +10% limit, stop}`, `B {PT2 +20% limit, stop}` (3 contracts), `C {runner stop}`. When a target fills,
-  IBKR cancels only that contract's stop. Exits attached to the BUY itself can't be used: IBKR forces them to the
-  BUY's full size.
-- **PT1 fills:** the other stops go to break-even (entry + 0.03). **PT2 fills** (or, with 2 contracts, the bid
-  reaches the trail start): the runner's stop is cancelled and an **IBKR 10% trailing stop** placed (IBKR won't
-  turn a stop into a trail). Until `trail_initial_ok` is proven on paper, the switch waits until the trail
-  would start at the +10% lock.
+- Right after the fill, **1-contract exits in linked groups**, priced from IBKR's fill price. **Always 2 contracts**
+  (his rules, 3 Dec 2026): `A {target +20% limit, stop -15%}` and `B {target +40% limit, stop -15%}`. When A's target
+  fills, IBKR cancels only A's stop and Jarvis moves **B's stop to the entry price**; B's +40% target keeps resting.
+  No trailing stop. Exits attached to the BUY itself can't be used: IBKR forces them to the BUY's full size.
+- If you buy **1 or 3** yourself, Jarvis puts a −15% stop on each contract (no targets) and says the rules are for 2.
 - **15:30 ET** (30 min before an early close): cancel every exit, then sell what's left at market, once.
 - **Your changes:** sell part of it and Jarvis cancels exits so its stops never exceed what you hold (PT2's
   group first); sell all of it and Jarvis cancels every leftover exit; move one of its orders and that order is
@@ -193,7 +190,7 @@ What Jarvis does:
 The fences:
 
 - Jarvis buys only on your **Confirm**, within 10 s of the card (single-use token), and only if the ask moved
-  at most 5% since the card. QQQ options, today's expiry, 2 or 3 contracts, long only, 09:30 to the exit time.
+  at most 5% since the card. QQQ options, today's expiry, 2 contracts, long only, 09:30 to the exit time.
 - IBKR must be connected to **the configured account**, and that account must be a **paper (DU…) account unless
   `live` is true**. No other QQQ option position or order at IBKR (or in TradingView) and no entry working.
 - Jarvis's stops on a contract never exceed the contracts held (IBKR would accept more), stops only move up,

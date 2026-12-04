@@ -497,7 +497,7 @@ def test_ibkr_defaults_are_off_and_paper(tmp_path):
     cfg = tr.load_config(tmp_path / "none.json")
     assert cfg["ibkr"] == {"enabled": False, "host": "127.0.0.1", "port": 4001, "client_id": 0, "account": None,
                            "live": False, "auto_protect": True, "entry_fill_s": 5.0, "reconnect_s": 5.0,
-                           "trail_initial_ok": True}  # proven on paper 2 Dec 2026
+                           "target_a": 0.20, "target_b": 0.40, "runner_be_offset": 0.0}
 
 
 def test_ibkr_override_merges_not_replaces(tmp_path):

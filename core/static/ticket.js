@@ -15,7 +15,8 @@
 
   // api: (path, opts) => Promise<json>, with the token. box: the element the ticket lives in.
   window.JarvisTicket = function (api, box) {
-    let side = "call", qty = 3, timer = null, built = false;
+    let side = "call", timer = null, built = false;
+    const qty = 2;  // his rules: always 2 contracts
     const parts = {};
 
     function close() { clearTimeout(timer); timer = null; parts.card.replaceChildren(); }
@@ -24,11 +25,6 @@
       built = true;
       parts.quotes = el("div", "t-quotes");
       const row = el("div", "t-row");
-      const qtyBtns = [2, 3].map((n) => {
-        const b = el("button", n === qty ? "sel" : "", String(n));
-        b.onclick = () => { qty = n; qtyBtns.forEach((x, i) => x.classList.toggle("sel", [2, 3][i] === n)); };
-        return b;
-      });
       const stop = parts.stop = el("input");
       stop.type = "number"; stop.step = "0.5"; stop.min = "1"; stop.title = "Stop, % below the ask";
       const d = st.ticket && st.ticket.stop_pct_default;
@@ -44,7 +40,7 @@
       };
       const call = el("button", "primary", "CALL"), put = el("button", "primary", "PUT");
       call.onclick = go("call"); put.onclick = go("put");
-      row.append(el("span", "", "Entry"), call, put, el("span", "", "qty"), ...qtyBtns, el("span", "", "stop %"), stop);
+      row.append(el("span", "", "Entry"), call, put, el("span", "", "2 ×"), el("span", "", "stop %"), stop);
       parts.card = el("div");
       parts.err = el("div", "t-err");
       parts.msg = el("div", "t-msg");
@@ -58,8 +54,7 @@
       const card = el("div", "t-card");
       const g = el("div", "pos-grid");
       const line = (k, v) => g.append(el("span", "k", k), el("span", "v", v), el("span", "d", ""));
-      line("Ask", px(t.ask)); line("Stop", px(t.stop)); line("PT1", px(t.pt1));
-      if (t.pt2 != null) line("PT2", px(t.pt2));
+      line("Ask", px(t.ask)); line("Stops", px(t.stop)); line("Target A", px(t.pt1)); line("Target B", px(t.pt2));
       line("Risk", usd(t.risk));
       const btns = el("div", "t-row");
       const ok = el("button", "primary", "Confirm"), no = el("button", "", "Cancel");

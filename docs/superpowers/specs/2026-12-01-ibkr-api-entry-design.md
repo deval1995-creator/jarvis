@@ -3,6 +3,13 @@
 **Date:** 1 Dec 2026 · **Status:** approved by Deval, 1 Dec 2026 · **Supersedes:** `2026-11-30-split-bracket-entry-design.md`
 (the TradingView split-bracket entry, which IBKR rejects)
 
+## Change, 3 Dec 2026: his 2-contract rules
+
+Always 2 contracts (no 3). Exits: `A {target +20%, stop -15%}`, `B {target +40%, stop -15%}`; when A's target fills, B's
+stop moves to the entry price (`runner_be_offset` 0); B's target keeps resting; **no trail** (the trail sections below
+are superseded). His own buy of 1 or 3: a -15% stop on each contract, no targets, and a warning. Same for the ticket,
+TWS and TradingView buys (one trade manager). Time rules (10-minute limit, out by 10:45) come next.
+
 ## Why
 
 The split-bracket entry (three 1-contract bracket buys through TradingView) failed live on 1 Dec 09:51: the first

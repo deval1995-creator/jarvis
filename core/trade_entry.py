@@ -1,10 +1,10 @@
 """The entry ticket: the only way Jarvis buys, and only on Deval's Confirm click on the HUD.
 
-Deval picks CALL or PUT, 2 or 3 contracts and a stop % (default 15). The ticket is for today's
+Deval picks CALL or PUT and a stop % (default 15); always 2 contracts (his rules, 3 Dec 2026). The ticket is for today's
 at-the-money QQQ option (strike nearest QQQ's last price) and is priced from its ask:
 
-    stop = ask - stop%  (rounded up)   PT1 = ask + 10%   PT2 = ask + 20% (3 contracts)
-    risk = (ask - stop) x contracts x 100
+    stop = ask - stop%  (rounded up)   target A = ask + 20%   target B = ask + 40%
+    risk = (ask - stop) x 2 x 100   (the card's figures; the exits are priced from the actual fill)
 
 A preview hands back a single-use token that lasts 10 s and is bound to that preview (symbol,
 contracts, stop %). Confirm re-checks every rule against the latest reading, prices the legs
@@ -72,8 +72,8 @@ class TicketDesk:
             stop_pct = self.stop_pct_default()
         if side not in SIDES:
             return {"error": "Pick a call or a put."}
-        if isinstance(qty, bool) or not isinstance(qty, int) or qty not in (2, 3):
-            return {"error": "An entry is 2 or 3 contracts."}
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty != 2:
+            return {"error": "An entry is always 2 contracts."}
         if isinstance(stop_pct, bool) or not isinstance(stop_pct, (int, float)) or not STOP_PCT[0] <= stop_pct <= STOP_PCT[1]:
             return {"error": f"The stop must be {STOP_PCT[0]}% to {STOP_PCT[1]}% below the ask."}
         err = self._refusal(snap, now, pending, ibkr)
@@ -142,13 +142,11 @@ class TicketDesk:
             out.append({"side": side, "name": self._name(sym), "bid": q.get("bid"), "ask": q.get("ask")})
         return out
 
-    def _prices(self, ask: float, qty: int, stop_pct: float) -> tuple[float, float, float | None]:
-        """(stop, PT1, PT2 or None) from an ask: the stop % below it, the config's PT1/PT2 % above it."""
-        tick = self.cfg["tick"]
+    def _prices(self, ask: float, qty: int, stop_pct: float) -> tuple[float, float, float]:
+        """(stop, target A, target B) from an ask: the stop % below it, +20% / +40% above it (his rules)."""
+        tick, ib = self.cfg["tick"], self.cfg["ibkr"]
         stop = up(ask * (1 - stop_pct / 100), tick)
-        pt1 = up(ask * (1 + self.cfg["pt1"]), tick)
-        pt2 = up(ask * (1 + self.cfg["pt2"]), tick) if qty == 3 else None
-        return stop, pt1, pt2
+        return stop, up(ask * (1 + ib["target_a"]), tick), up(ask * (1 + ib["target_b"]), tick)
 
     # ---------- the rules ----------
 

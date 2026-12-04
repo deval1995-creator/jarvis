@@ -39,23 +39,22 @@ def test_atm_symbol():
 
 
 def test_preview_prices():
-    t = TicketDesk(CFG).preview("call", 3, 15, snap(), NOW)
+    t = TicketDesk(CFG).preview("call", 2, 15, snap(), NOW)
     assert "error" not in t, t
-    assert t["symbol"] == CALL and t["qty"] == 3 and t["ask"] == 2.64
+    assert t["symbol"] == CALL and t["qty"] == 2 and t["ask"] == 2.64
     assert t["stop"] == up(2.64 * 0.85, 0.01) == 2.25
-    assert t["pt1"] == up(2.64 * 1.10, 0.01) == 2.91
-    assert t["pt2"] == up(2.64 * 1.20, 0.01) == 3.17
-    assert t["risk"] == 117.0
+    assert t["pt1"] == up(2.64 * 1.20, 0.01) == 3.17   # target A +20%
+    assert t["pt2"] == up(2.64 * 1.40, 0.01) == 3.70   # target B +40%
+    assert t["risk"] == 78.0                           # (2.64 - 2.25) x 2 x 100
     assert t["name"] == "QQQ 656 Call (today)"
     assert len(t["token"]) >= 16
-    two = TicketDesk(CFG).preview("call", 2, 15, snap(), NOW)
-    assert two["pt2"] is None
+    assert "error" in TicketDesk(CFG).preview("call", 3, 15, snap(), NOW)  # always 2 contracts
 
 
 def test_stop_pct_defaults_to_the_config():
-    t = TicketDesk(CFG).preview("call", 3, None, snap(), NOW)
+    t = TicketDesk(CFG).preview("call", 2, None, snap(), NOW)
     assert t["stop"] == up(2.64 * 0.85, 0.01) == 2.25
-    t = TicketDesk({**CFG, "entry_stop_pct": 0.12}).preview("call", 3, None, snap(), NOW)
+    t = TicketDesk({**CFG, "entry_stop_pct": 0.12}).preview("call", 2, None, snap(), NOW)
     assert t["stop"] == up(2.64 * 0.88, 0.01) == 2.33
     w, _ = watcher({**CFG, "entry_stop_pct": 0.12})
     assert w.status()["ticket"]["stop_pct_default"] == 12.0
@@ -82,7 +81,7 @@ def test_confirm_once_within_10s():
 def test_new_preview_replaces_the_old_ticket():
     d = TicketDesk(CFG)
     old = d.preview("call", 2, 15, snap(), NOW)
-    d.preview("put", 3, 15, snap(), NOW)
+    d.preview("put", 2, 15, snap(), NOW)
     assert d.confirm(old["token"], snap(), NOW + 1) == (None, "ticket expired")
 
 
@@ -147,11 +146,11 @@ def test_qty_must_be_2_or_3():
 
 def test_confirm_builds_the_ibkr_entry():
     d = TicketDesk(CFG)
-    t = d.preview("call", 3, 15, snap(), NOW)
+    t = d.preview("call", 2, 15, snap(), NOW)
     entry, err = d.confirm(t["token"], snap(), NOW + 1)
     assert err is None and entry["req"]
     assert entry["contract"] == {"con_id": None, "expiry": "20261130", "right": "C", "strike": 656.0}
-    assert (entry["qty"], entry["stop_pct"]) == (3, 0.15)
+    assert (entry["qty"], entry["stop_pct"]) == (2, 0.15)
     t = d.preview("put", 2, 12, snap(), NOW)
     entry, _ = d.confirm(t["token"], snap(), NOW + 1)
     assert entry["contract"]["right"] == "P" and entry["qty"] == 2 and entry["stop_pct"] == 0.12
@@ -174,7 +173,7 @@ def test_confirm_refuses_when_the_ask_fell_to_the_stop():
 def test_confirm_refuses_when_the_ask_moved_more_than_5_percent():
     for ask in (2.80, 2.48):                              # +6%, -6%
         d = TicketDesk(CFG)
-        t = d.preview("call", 3, 15, snap(), NOW)
+        t = d.preview("call", 2, 15, snap(), NOW)
         assert d.confirm(t["token"], snap(ask=ask), NOW + 1) == (None, "Price moved, preview again.")
         assert d.entry is None
     d = TicketDesk(CFG)
@@ -241,11 +240,11 @@ def test_watcher_keeps_the_atm_pair_watched():
 def test_confirm_sends_one_ibkr_buy():
     w, sent = watcher()
     asyncio.run(w.handle(snap()))
-    t = asyncio.run(w.ticket("call", 3, 15, now=NOW))
+    t = asyncio.run(w.ticket("call", 2, 15, now=NOW))
     assert t["symbol"] == CALL
     assert asyncio.run(w.confirm_ticket(t["token"], now=NOW + 2)) == {"ok": True, "error": None}
     buys = [a for a in w.link.done if a["act"] == "buy"]
-    assert len(buys) == 1 and buys[0]["qty"] == 3 and buys[0]["contract"]["strike"] == 656.0
+    assert len(buys) == 1 and buys[0]["qty"] == 2 and buys[0]["contract"]["strike"] == 656.0
     assert not [c for c in sent if c.get("cmd") == "enter"]  # nothing through TradingView any more
     assert asyncio.run(w.confirm_ticket(t["token"], now=NOW + 3)) == {"ok": False, "error": "ticket expired"}
     t2 = asyncio.run(w.ticket("call", 2, 15, now=NOW + 3))
@@ -287,16 +286,16 @@ OPT = {"con_id": 111, "expiry": "20261130", "right": "C", "strike": 656.0}
 
 
 def protected(w):
-    """His own buy of 3 of the ATM call at 2.64: Jarvis protects it."""
-    w.ibkr.on_event({"kind": "position", "contract": OPT, "qty": 3, "avg_cost": 2.64}, NOW)
+    """His own buy of 2 of the ATM call at 2.64: Jarvis protects it."""
+    w.ibkr.on_event({"kind": "position", "contract": OPT, "qty": 2, "avg_cost": 2.64}, NOW)
     asyncio.run(w.ibkr_step({"kind": "exec", "exec_id": "e1", "order_id": 900, "ref": "", "contract": OPT,
-                             "side": "BOT", "qty": 3, "price": 2.64}, now=NOW))
+                             "side": "BOT", "qty": 2, "price": 2.64}, now=NOW))
 
 
 def test_rulebook_ignores_ibkr_managed_contract():
     w, sent = watcher()
     protected(w)
-    pos = {"id": "p", "symbol": CALL, "name": CALL, "qty": 3, "side": "long", "avg": 2.64, "pl": 0, "last": 2.64}
+    pos = {"id": "p", "symbol": CALL, "name": CALL, "qty": 2, "side": "long", "avg": 2.64, "pl": 0, "last": 2.64}
     asyncio.run(w.handle(snap([pos])))
     assert w.rules.offer is None  # no "arm the rules?" for a trade the IBKR manager already runs
     assert w.status()["rules"]["state"] == "off"
@@ -324,8 +323,8 @@ def test_status_includes_ibkr():
     w, _ = watcher()
     protected(w)
     s = w.status()["ibkr"]
-    assert s["state"] == "managing" and s["qty"] == 3 and s["link"]["state"] == "up"
-    assert {o["role"] for o in s["orders"]} == {"PT1", "stopA", "PT2", "stopB", "runner"}
+    assert s["state"] == "managing" and s["qty"] == 2 and s["link"]["state"] == "up"
+    assert {o["role"] for o in s["orders"]} == {"PT1", "stopA", "PT2", "runner"}
 
 
 def test_api_ticket_routes_need_the_token(tmp_path):
@@ -384,7 +383,7 @@ def test_ticket_page_is_served_with_the_token(tmp_path):
 def test_hud_still_shows_the_ibkr_managed_position():
     w, _ = watcher()
     protected(w)
-    pos = {"id": "p", "symbol": CALL, "name": CALL, "qty": 3, "side": "long", "avg": 2.64, "pl": 0, "last": 2.64}
+    pos = {"id": "p", "symbol": CALL, "name": CALL, "qty": 2, "side": "long", "avg": 2.64, "pl": 0, "last": 2.64}
     asyncio.run(w.handle(snap([pos])))
     assert [p["symbol"] for p in w.status()["positions"]] == [CALL]  # only the RuleBook is kept off it
 
@@ -397,7 +396,7 @@ def test_watcher_reads_all_orders_then_protects_a_position():
 
     async def snapshot():
         snaps.append(1)
-        return {"orders": [], "positions": [{"kind": "position", "contract": OPT, "qty": 3, "avg_cost": 2.64}], "execs": []}
+        return {"orders": [], "positions": [{"kind": "position", "contract": OPT, "qty": 2, "avg_cost": 2.64}], "execs": []}
     link.snapshot = snapshot
-    asyncio.run(w.ibkr_step({"kind": "position", "contract": OPT, "qty": 3, "avg_cost": 2.64}, now=NOW))
-    assert snaps and len([a for a in link.done if a["act"] == "place"]) == 5
+    asyncio.run(w.ibkr_step({"kind": "position", "contract": OPT, "qty": 2, "avg_cost": 2.64}, now=NOW))
+    assert snaps and len([a for a in link.done if a["act"] == "place"]) == 4

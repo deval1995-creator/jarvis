@@ -6,9 +6,8 @@ Pure state machine, like the RuleBook: IBKR events in (core/ibkr.py turns ib_asy
     ticket Confirm -> BUY n at market (one order, never re-sent)
     fills          -> per-contract exits (core/ibkr_plan.py): PT1 / PT2 limits and stops, linked in OCA groups
     his own buy    -> the same exits, when it has none (auto-protect), the moment its fills arrive
-    PT1 fills      -> the other stops to break-even         (Task 4)
-    PT2 / +20%     -> the runner becomes an IBKR 10% trail  (Task 4)
-    15:30 ET       -> cancel the exits, sell what's left    (Task 4)
+    target A fills -> the runner's stop to the entry price (its +40% target keeps resting at IBKR)
+    15:30 ET       -> cancel the exits, sell what's left
 
 Never: a second BUY for one confirm; more Jarvis stops than contracts held; touching an order that isn't Jarvis's.
 """
@@ -19,7 +18,7 @@ import itertools
 import logging
 from datetime import datetime
 
-from core.ibkr_plan import STOPS, exit_orders, protect_decision, shrink_to, trail_switch_due
+from core.ibkr_plan import STOPS, exit_orders, protect_decision, shrink_to
 from core.scheduler import ET
 from core.trade_rules import event, exit_dt, up
 
@@ -143,15 +142,12 @@ class IbkrTrader:
         return [], []
 
     def on_bid(self, con_id: int, bid: float, now: float) -> tuple[list[dict], list[dict]]:
-        """The option's bid (TradingView, or IBKR's own quote): tracks the high and starts the trail when due."""
+        """The option's bid (TradingView, or IBKR's own quote). His rules have no trail: kept for the record only."""
+        if bid and bid > 0:
+            self.bids[con_id] = bid
         t = self.trade
-        if not t or t["phase"] != "managing" or t["contract"].get("con_id") != con_id or not bid or bid <= 0:
-            return [], []
-        t["high"] = max(t["high"], bid)
-        sold = {r for r, e in t["exits"].items() if e["status"] == "Filled"}
-        eligible = (t["n"] == 2 and "PT1" in sold) or (t["n"] == 3 and "PT2" in sold)
-        if t["trail"] is None and eligible and trail_switch_due(t["avg"], t["high"], self.cfg):
-            return self._start_trail()
+        if t and t["phase"] == "managing" and t["contract"].get("con_id") == con_id and bid and bid > 0:
+            t["high"] = max(t["high"], bid)
         return [], []
 
     def _position_up(self, ev: dict, prev: float, now: float):
@@ -371,13 +367,6 @@ class IbkrTrader:
                 and e["type"] in STOPS:
             t.setdefault("his_cancel", {})[role] = now
         if ev["status"] in DONE and ev["status"] != "Filled":
-            if role == "runner" and t["trail"] == "switching":
-                if t.get("time_exit"):
-                    t["trail"] = None  # closing anyway: no trail (I1)
-                else:
-                    a, e = self._place_trail()
-                    acts += a
-                    evs += e
             a, e = self._time_exit(now)
             acts += a
             evs += e
@@ -418,26 +407,14 @@ class IbkrTrader:
             self._save()
             return acts, evs
         if role == "PT1":
-            be = up(t["avg"] + self.cfg["be_offset"], self.cfg["tick"])
-            for r in ("stopB", "runner"):
-                acts += self._raise(r, be)
+            be = up(t["avg"] + self.ib["runner_be_offset"], self.cfg["tick"])
+            acts += self._raise("runner", be)
             t["be"] = True
-            # say what the stops are now (a stop already above break-even stays where it is)
-            left = sorted({e["price"] for r, e in t["exits"].items() if r in ("stopB", "runner") and e["status"] not in GONE
-                           and e["price"]})
-            where = ", ".join(f"{x:.2f}" for x in left) or f"{be:.2f}"
-            verb = "to" if not left or left == [be] else "at"
-            evs.append(event("PT1", f"PT1 sold 1 at {price:.2f}; stops {verb} {where}."))
-        elif role == "PT2":
-            t["high"] = max(t["high"], price)
-            if self.ib["trail_initial_ok"]:
-                a, _ = self._start_trail()
-                acts += a
-                evs.append(event("PT2", f"PT2 sold 1 at {price:.2f}; handing the runner to an IBKR trail."))
-            else:
-                lock = up(t["avg"] * (1 + self.cfg["lock"]), self.cfg["tick"])
-                acts += self._raise("runner", lock)
-                evs.append(event("PT2", f"PT2 sold 1 at {price:.2f}; runner's stop to {lock:.2f}."))
+            e = self._x("runner")
+            now_at = e["price"] if e and e["status"] not in GONE else be
+            how = f"runner's stop to the entry, {be:.2f}" if abs(now_at - be) < 1e-9 else f"runner's stop stays at {now_at:.2f}"
+            evs.append(event("Target A", f"Target A sold 1 at {price:.2f}; {how}. Target B {self._x('PT2')['price']:.2f} "
+                             "is still working." if self._x("PT2") else f"Target A sold 1 at {price:.2f}; {how}."))
         self._save()
         return acts, evs
 
@@ -472,25 +449,6 @@ class IbkrTrader:
         e.setdefault("mine", []).append(price)
         return [{"act": "modify", "key": f"{self.trade['id']}-{role}-mod-{next(self._seq)}", "order_id": e["order_id"],
                  "price": price}]
-
-    def _start_trail(self):
-        """Cancel the runner's stop; the trail is placed once IBKR confirms it's gone (a TRAIL in the same OCA group
-        would be cancelled with it, and IBKR won't turn a STP into a TRAIL)."""
-        t = self.trade
-        e = self._x("runner")
-        if not e or e["status"] in GONE or e["order_id"] is None or t["trail"] is not None:
-            return [], []
-        t["trail"] = "switching"
-        return [self._cancel(e["order_id"], "runner-cancel")], []
-
-    def _place_trail(self):
-        t = self.trade
-        floor = up(t["avg"] * (1 + self.cfg["lock"]), self.cfg["tick"])
-        o = {"act": "place", "role": "trail", "type": "TRAIL", "qty": 1, "price": None,
-             "trail_pct": round(self.cfg["trail_wide"] * 100, 4),
-             "trail_stop": floor if self.ib["trail_initial_ok"] else None, "oca": t["id"] + "D"}
-        t["trail"] = "on"
-        return [self._exit_action(o)], [event("Trailing", f"Runner trailing at IBKR, 10% under the high (floor {floor:.2f}).")]
 
     def _his_cancels(self, now: float):
         """A Jarvis stop cancelled, not by Jarvis: an OCA partner's fill explains it; otherwise he cancelled it."""
@@ -620,12 +578,17 @@ class IbkrTrader:
         for o in orders:
             acts.append(self._exit_action(o))
         stop = next(o["price"] for o in acts if o["role"] == "runner")
-        pts = [f"PT{i} {o['price']:.2f}" for i, o in ((1, self._x("PT1")), (2, self._x("PT2"))) if o]
         lead = (f"You're in, sir: {n} at {avg:.2f}." if t["source"] == "ticket"
                 else f"Sir, I've protected your {n} at {avg:.2f}:")
-        text = f"{lead} Stop {stop:.2f}" + (", " + ", ".join(pts) if pts else "") + "."
+        if n == 2:
+            text = f"{lead} Stops {stop:.2f}; target A {acts[0]['price']:.2f}, target B {acts[2]['price']:.2f}."
+            evs = [event("Entered" if t["source"] == "ticket" else "Protected", text)]
+        else:
+            text = (f"{lead} a stop at {stop:.2f} on each. Your rules are for 2 contracts, so there are no targets on "
+                    f"this {n}.")
+            evs = [event("Entered" if t["source"] == "ticket" else "Protected", text, "warn")]
         self._save()
-        return acts, [event("Entered" if t["source"] == "ticket" else "Protected", text)]
+        return acts, evs
 
     def _exit_action(self, o: dict, retries: int = 0) -> dict:
         t = self.trade
@@ -705,11 +668,7 @@ class IbkrTrader:
         return c.get("expiry") == datetime.fromtimestamp(now, ET).strftime("%Y%m%d")
 
     def _trail_est(self):
-        t = self.trade
-        if not t or t.get("trail") != "on" or not t.get("avg"):
-            return None
-        floor = up(t["avg"] * (1 + self.cfg["lock"]), self.cfg["tick"])
-        return round(max(floor, t["high"] * (1 - self.cfg["trail_wide"])), 2)
+        return None  # no trail in his rules
 
     def _save(self) -> None:
         if self.store is not None:

@@ -1,12 +1,12 @@
 """The IBKR exit structure and the decisions around it, as pure functions (no IBKR, no clock).
 
-Proven on the IBKR paper account (1 Dec 2026): exits attached to a parent BUY are forced to its full size, so
-after a plain BUY fills, each contract gets its own 1-contract sell orders in linked one-cancels-all groups:
+Deval's rules (3 Dec 2026): always 2 contracts, two separate 1-contract groups, linked one-cancels-all at IBKR:
 
-    3 contracts   A {PT1 limit, stop}   B {PT2 limit, stop}   C {runner stop}
-    2 contracts   A {PT1 limit, stop}   C {runner stop}
-    1 contract    C {stop}
+    A          {target +20% limit, stop -15%}
+    B (runner) {target +40% limit, stop -15%}      after A's target fills, B's stop moves to the entry price
 
+Any other size (his own buy of 1 or 3): a -15% stop on each contract, no targets (never left unprotected).
+Exits attached to a parent BUY can't be used: IBKR forces them to the parent's full size (paper, 1 Dec).
 IBKR does NOT stop Jarvis putting more stops on a contract than it holds (paper: 4 stops on 1 contract were all
 accepted), so the stop count is kept at or below the contracts held here, by Jarvis.
 """
@@ -20,19 +20,16 @@ STOPS = ("STP", "TRAIL")
 
 def exit_orders(n: int, avg: float, stop_pct: float, cfg: dict, tag: str) -> list[dict]:
     """The exits for n contracts bought at avg (stop_pct a fraction, e.g. 0.15). `place` actions without key/con_id."""
-    tick = cfg["tick"]
+    tick, ib = cfg["tick"], cfg["ibkr"]
     stop = up(avg * (1 - stop_pct), tick)
-    pt1, pt2 = up(avg * (1 + cfg["pt1"]), tick), up(avg * (1 + cfg["pt2"]), tick)
 
     def o(role, typ, price, grp):
         return {"act": "place", "role": role, "type": typ, "qty": 1, "price": price, "trail_pct": None,
                 "trail_stop": None, "oca": tag + grp}
-    out = []
-    if n >= 2:
-        out += [o("PT1", "LMT", pt1, "A"), o("stopA", "STP", stop, "A")]
-    if n >= 3:
-        out += [o("PT2", "LMT", pt2, "B"), o("stopB", "STP", stop, "B")]
-    return out + [o("runner", "STP", stop, "C")]
+    if n == 2:
+        return [o("PT1", "LMT", up(avg * (1 + ib["target_a"]), tick), "A"), o("stopA", "STP", stop, "A"),
+                o("PT2", "LMT", up(avg * (1 + ib["target_b"]), tick), "B"), o("runner", "STP", stop, "B")]
+    return [o("runner", "STP", stop, "C")] + [o(f"extra{k}", "STP", stop, f"E{k}") for k in range(1, max(1, n))]
 
 
 def protect_decision(held: float, his_buy_remaining: float, sells: list[dict],
@@ -58,24 +55,16 @@ def protect_decision(held: float, his_buy_remaining: float, sells: list[dict],
 
 
 def shrink_to(held: float, exits: list[dict]) -> list[str]:
-    """Roles to cancel so the stops left (STP/TRAIL) are at most what's held: group B (PT2 + its stop) first, then
-    group A (PT1 + its stop); the runner's last. exits: live Jarvis exits, {"role","type"}."""
+    """Roles to cancel so the stops left (STP/TRAIL) are at most what's held: extra stops first, then group A
+    (target A + its stop); the runner's group B last. exits: live Jarvis exits, {"role","type"}."""
     stops = sum(1 for e in exits if e["type"] in STOPS)
     have = {e["role"] for e in exits}
     out = []
     extras = tuple(r for r in sorted(have) if r.startswith("extra"))
-    for group in tuple((r,) for r in extras) + (("PT2", "stopB"), ("PT1", "stopA"), ("runner", "trail")):
+    for group in tuple((r,) for r in extras) + (("PT1", "stopA"), ("PT2", "runner")):
         if stops <= held:
             break
         drop = [r for r in group if r in have]
         stops -= sum(1 for e in exits if e["role"] in drop and e["type"] in STOPS)
         out += drop
     return out
-
-
-def trail_switch_due(avg: float, bid_high: float, cfg: dict) -> bool:
-    """Is it time to hand the runner to an IBKR 10% trailing stop? With a proven initial trail price (trail_initial_ok)
-    at +20%; otherwise once high x 0.90 is already at the +10% lock (+22.3%), so the trail never starts below it."""
-    if cfg["ibkr"]["trail_initial_ok"]:
-        return bid_high >= avg * (1 + cfg["trail_start"]) - 1e-9
-    return bid_high * (1 - cfg["trail_wide"]) >= avg * (1 + cfg["lock"]) - 1e-9

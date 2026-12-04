@@ -13,17 +13,28 @@ def roles(orders):
     return [o["role"] for o in orders]
 
 
-def test_exit_orders_3_2_1():
-    three = ip.exit_orders(3, 3.23, 0.15, cfg(), "t")
-    assert roles(three) == ["PT1", "stopA", "PT2", "stopB", "runner"]
-    by = {o["role"]: o for o in three}
-    assert (by["PT1"]["type"], by["PT1"]["price"], by["PT1"]["oca"]) == ("LMT", 3.56, "tA")
-    assert (by["stopA"]["type"], by["stopA"]["price"], by["stopA"]["oca"]) == ("STP", 2.75, "tA")
-    assert (by["PT2"]["price"], by["PT2"]["oca"], by["stopB"]["oca"]) == (3.88, "tB", "tB")
-    assert (by["runner"]["type"], by["runner"]["price"], by["runner"]["oca"]) == ("STP", 2.75, "tC")
-    assert all(o["act"] == "place" and o["qty"] == 1 for o in three)
-    assert roles(ip.exit_orders(2, 1.0, 0.15, cfg(), "t")) == ["PT1", "stopA", "runner"]
-    assert roles(ip.exit_orders(1, 1.0, 0.15, cfg(), "t")) == ["runner"]
+def test_exit_orders_2_contracts():
+    two = ip.exit_orders(2, 3.00, 0.15, cfg(), "t")
+    assert roles(two) == ["PT1", "stopA", "PT2", "runner"]
+    by = {o["role"]: o for o in two}
+    assert (by["PT1"]["type"], by["PT1"]["price"], by["PT1"]["oca"]) == ("LMT", 3.60, "tA")   # A: +20%
+    assert (by["stopA"]["type"], by["stopA"]["price"], by["stopA"]["oca"]) == ("STP", 2.55, "tA")  # -15%
+    assert (by["PT2"]["type"], by["PT2"]["price"], by["PT2"]["oca"]) == ("LMT", 4.20, "tB")   # B: +40%
+    assert (by["runner"]["type"], by["runner"]["price"], by["runner"]["oca"]) == ("STP", 2.55, "tB")
+    assert all(o["act"] == "place" and o["qty"] == 1 for o in two)
+
+
+def test_exit_orders_plan_examples():
+    """The rule sheet's table: entry -> stop / A / B."""
+    for entry, stop, a, b in ((2.50, 2.13, 3.00, 3.50), (3.00, 2.55, 3.60, 4.20), (3.30, 2.81, 3.96, 4.62)):
+        by = {o["role"]: o["price"] for o in ip.exit_orders(2, entry, 0.15, cfg(), "t")}
+        assert (by["stopA"], by["runner"], by["PT1"], by["PT2"]) == (stop, stop, a, b)
+
+
+def test_other_sizes_get_a_stop_on_each_contract_only():
+    assert [(o["role"], o["type"]) for o in ip.exit_orders(1, 1.0, 0.15, cfg(), "t")] == [("runner", "STP")]
+    three = ip.exit_orders(3, 1.0, 0.15, cfg(), "t")
+    assert [o["type"] for o in three] == ["STP"] * 3 and len({o["oca"] for o in three}) == 3
 
 
 J = lambda t, q=1: {"ref": "jarvis", "type": t, "qty": q}
@@ -65,23 +76,15 @@ def ex(*rs):
     return [{"role": r, "type": t.get(r, "STP")} for r in rs]
 
 
-def test_shrink_to_drops_pt2_group_first():
-    full = ex("PT1", "stopA", "PT2", "stopB", "runner")
-    assert sorted(ip.shrink_to(2, full)) == ["PT2", "stopB"]
-    assert sorted(ip.shrink_to(1, full)) == ["PT1", "PT2", "stopA", "stopB"]
-    assert ip.shrink_to(3, full) == []
+def test_shrink_to_drops_group_a_first_and_keeps_the_runner():
+    full = ex("PT1", "stopA", "PT2", "runner")
+    assert sorted(ip.shrink_to(1, full)) == ["PT1", "stopA"]
+    assert ip.shrink_to(2, full) == []
 
 
 def test_shrink_to_flat_cancels_all():
-    assert sorted(ip.shrink_to(0, ex("PT1", "stopA", "runner"))) == ["PT1", "runner", "stopA"]
+    assert sorted(ip.shrink_to(0, ex("PT1", "stopA", "PT2", "runner"))) == ["PT1", "PT2", "runner", "stopA"]
 
 
-def test_shrink_counts_a_trail_as_a_stop():
-    assert ip.shrink_to(1, ex("trail")) == [] and ip.shrink_to(0, ex("trail")) == ["trail"]
-
-
-def test_trail_switch_due_both_modes():
-    on, off = cfg(trail_initial_ok=True), cfg(trail_initial_ok=False)
-    assert ip.trail_switch_due(1.00, 1.20, on) and not ip.trail_switch_due(1.00, 1.19, on)
-    assert not ip.trail_switch_due(1.00, 1.20, off)          # 1.20 x 0.90 = 1.08 < +10% lock
-    assert ip.trail_switch_due(1.00, 1.223, off) and not ip.trail_switch_due(1.00, 1.22, off)
+def test_shrink_drops_extra_stops_first():
+    assert ip.shrink_to(1, ex("runner", "extra1")) == ["extra1"]

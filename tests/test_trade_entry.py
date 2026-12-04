@@ -156,11 +156,14 @@ def test_confirm_builds_the_ibkr_entry():
     assert entry["contract"]["right"] == "P" and entry["qty"] == 2 and entry["stop_pct"] == 0.12
 
 
-def test_confirm_refuses_when_the_atm_strike_moved():
+def test_confirm_refuses_when_the_ask_left_the_band():
     d = TicketDesk(CFG)
-    t = d.preview("call", 2, 15, snap(), NOW)
-    cmd, err = d.confirm(t["token"], snap(qqq=657.2), NOW + 1)
-    assert cmd is None and "preview" in err.lower()
+    q = {"NASDAQ:QQQ": {"last": 656.4}, C(656): {"bid": 3.18, "ask": 3.20}}
+    t = d.preview("call", 2, 15, snap(quotes=q), NOW)
+    assert t["symbol"] == C(656)
+    q2 = {"NASDAQ:QQQ": {"last": 656.4}, C(656): {"bid": 3.33, "ask": 3.34}}  # +4%: inside 5%, but above $3.30
+    cmd, err = d.confirm(t["token"], snap(quotes=q2), NOW + 1)
+    assert cmd is None and "3.30" in err
 
 
 def test_confirm_refuses_when_the_ask_fell_to_the_stop():
@@ -204,6 +207,9 @@ class FakeLink:
 
     async def watch_quote(self, con_id):
         self.done.append({"act": "watch_quote", "con_id": con_id})
+
+    async def watch_chain(self, expiry, strikes):
+        self.done.append({"act": "watch_chain", "expiry": expiry, "strikes": list(strikes)})
 
     async def run(self):
         return None
@@ -346,15 +352,15 @@ def test_api_ticket_routes_need_the_token(tmp_path):
 
 # ---------- the quotes the mini ticket window shows ----------
 
-def test_quotes_are_the_atm_pair():
+def test_quotes_show_the_contracts_the_ticket_would_pick():
     assert TicketDesk(CFG).quotes(snap(), NOW) == [
         {"side": "call", "name": "QQQ 656 Call (today)", "bid": 2.60, "ask": 2.64},
         {"side": "put", "name": "QQQ 656 Put (today)", "bid": 2.50, "ask": 2.55}]
     assert TicketDesk(CFG).quotes(snap(quotes={}), NOW) == []          # no QQQ price yet
     assert TicketDesk(CFG).quotes({"status": "error"}, NOW) == []
     half = {"NASDAQ:QQQ": {"last": 656.4}, CALL: {"bid": None, "ask": 2.64}}
-    assert TicketDesk(CFG).quotes(snap(quotes=half), NOW)[1] == {"side": "put", "name": "QQQ 656 Put (today)",
-                                                                  "bid": None, "ask": None}
+    assert TicketDesk(CFG).quotes(snap(quotes=half), NOW)[1] == {"side": "put", "name": "no put at $2.50-$3.30",
+                                                                  "bid": None, "ask": None}  # no put priced: none to pick
 
 
 def test_a_quote_change_is_broadcast():
@@ -400,3 +406,89 @@ def test_watcher_reads_all_orders_then_protects_a_position():
     link.snapshot = snapshot
     asyncio.run(w.ibkr_step({"kind": "position", "contract": OPT, "qty": 2, "avg_cost": 2.64}, now=NOW))
     assert snaps and len([a for a in link.done if a["act"] == "place"]) == 4
+
+
+
+# ---------- the contract: the highest ask from $2.50 to $3.30, never above (his rule, 3 Dec 2026) ----------
+
+def C(k):
+    return f"OPRA:QQQ261130C{k}.0"
+
+
+def P(k):
+    return f"OPRA:QQQ261130P{k}.0"
+
+
+def chain_quotes(**asks):
+    """{"C655": 3.55, ...} -> TradingView-style quotes plus QQQ."""
+    q = {"NASDAQ:QQQ": {"bid": None, "ask": None, "last": 656.4}}
+    for k, a in asks.items():
+        sym = (C if k[0] == "C" else P)(int(k[1:]))
+        q[sym] = {"bid": round(a - 0.02, 2), "ask": a, "last": a}
+    return q
+
+
+def test_ticket_picks_the_highest_ask_within_the_band():
+    q = chain_quotes(C654=4.10, C655=3.55, C656=3.20, C657=2.90, C658=2.45)
+    t = TicketDesk(CFG).preview("call", 2, 15, snap(quotes=q), NOW)
+    assert t["symbol"] == C(656) and t["ask"] == 3.20 and t["name"] == "QQQ 656 Call (today)"
+
+
+def test_ticket_never_above_3_30():
+    q = chain_quotes(C655=3.31, C654=3.60, C660=2.20)
+    t = TicketDesk(CFG).preview("call", 2, 15, snap(quotes=q), NOW)
+    assert "error" in t and "$2.50" in t["error"] and "$3.30" in t["error"] and "3.31" in t["error"]
+
+
+def test_ticket_takes_exactly_3_30_and_2_50():
+    assert TicketDesk(CFG).preview("call", 2, 15, snap(quotes=chain_quotes(C656=3.30, C657=3.31)), NOW)["ask"] == 3.30
+    assert TicketDesk(CFG).preview("call", 2, 15, snap(quotes=chain_quotes(C660=2.50, C661=2.49)), NOW)["ask"] == 2.50
+
+
+def test_ticket_put_side_same_rule():
+    q = chain_quotes(P658=3.70, P657=3.25, P656=2.95, C656=3.10)
+    t = TicketDesk(CFG).preview("put", 2, 15, snap(quotes=q), NOW)
+    assert t["symbol"] == P(657) and t["ask"] == 3.25
+
+
+def test_ticket_ignores_other_expiries():
+    q = chain_quotes(C656=3.20)
+    q["OPRA:QQQ261201C656.0"] = {"bid": 3.28, "ask": 3.29}  # tomorrow's: not today's 0DTE
+    assert TicketDesk(CFG).preview("call", 2, 15, snap(quotes=q), NOW)["symbol"] == C(656)
+
+
+def test_ibkr_chain_quotes_are_used_and_must_be_fresh():
+    q = {"NASDAQ:QQQ": {"last": 656.4}}  # TradingView: no option bid/ask (his second user has no IBKR data)
+    chain = {C(657): {"bid": 3.05, "ask": 3.08, "at": NOW - 1}, C(656): {"bid": 3.26, "ask": 3.29, "at": NOW - 9}}
+    t = TicketDesk(CFG).preview("call", 2, 15, snap(quotes=q), NOW, chain=chain)
+    assert t["symbol"] == C(657) and t["ask"] == 3.08  # 656's quote is 9 s old: not used
+
+
+def test_ticket_quotes_show_the_picked_call_and_put():
+    q = chain_quotes(C656=3.20, C657=2.90, P656=3.40, P655=3.10)
+    rows = TicketDesk(CFG).quotes(snap(quotes=q), NOW)
+    assert [(r["side"], r["name"], r["ask"]) for r in rows] == [("call", "QQQ 656 Call (today)", 3.20),
+                                                                ("put", "QQQ 655 Put (today)", 3.10)]
+
+
+def test_watcher_streams_a_strike_window_from_ibkr():
+    w, _ = watcher()
+    asyncio.run(w.handle(snap()))  # QQQ 656.4
+    chains = [a for a in w.link.done if a["act"] == "watch_chain"]
+    assert chains and chains[-1]["expiry"] == "20261130"
+    calls = sorted(k for r, k in chains[-1]["strikes"] if r == "C")
+    puts = sorted(k for r, k in chains[-1]["strikes"] if r == "P")
+    assert calls[0] <= 653 and calls[-1] >= 666 and puts[0] <= 646 and puts[-1] >= 659
+    n = len(chains)
+    asyncio.run(w.handle(snap(qqq=656.3)))
+    assert len([a for a in w.link.done if a["act"] == "watch_chain"]) == n  # same centre: not re-sent
+
+
+def test_chain_quotes_reach_the_ticket():
+    w, _ = watcher()
+    asyncio.run(w.handle(snap(quotes={"NASDAQ:QQQ": {"last": 656.4}})))
+    for k, a in ((657, 3.40), (658, 3.10), (659, 2.80)):
+        asyncio.run(w.ibkr_step({"kind": "chain_quote", "con_id": 900 + k, "expiry": "20261130", "right": "C",
+                                 "strike": float(k), "bid": round(a - 0.02, 2), "ask": a}, now=NOW))
+    t = asyncio.run(w.ticket("call", 2, 15, now=NOW + 1))
+    assert t["symbol"] == C(658) and t["ask"] == 3.10

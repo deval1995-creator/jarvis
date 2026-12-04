@@ -10,6 +10,11 @@ stop moves to the entry price (`runner_be_offset` 0); B's target keeps resting; 
 are superseded). His own buy of 1 or 3: a -15% stop on each contract, no targets, and a warning. Same for the ticket,
 TWS and TradingView buys (one trade manager). Time rules (10-minute limit, out by 10:45) come next.
 
+**Ticket contract (3 Dec):** today's call/put with the highest ask from $2.50 to $3.30, never above $3.30. Asks come from
+IBKR's live quotes (main login) for strikes ATM-3..ATM+10 (calls) and ATM-10..ATM+3 (puts), re-centred as QQQ moves;
+TradingView's second user sends no option bid/ask. Confirm keeps the previewed contract and refuses if its ask left the
+band or moved more than 5%.
+
 ## Why
 
 The split-bracket entry (three 1-contract bracket buys through TradingView) failed live on 1 Dec 09:51: the first

@@ -1,7 +1,8 @@
 """The entry ticket: the only way Jarvis buys, and only on Deval's Confirm click on the HUD.
 
-Deval picks CALL or PUT and a stop % (default 15); always 2 contracts (his rules, 3 Dec 2026). The ticket is for today's
-at-the-money QQQ option (strike nearest QQQ's last price) and is priced from its ask:
+Deval picks CALL or PUT and a stop % (default 15); always 2 contracts (his rules, 3 Dec 2026). The ticket is for
+today's QQQ call (or put) with the HIGHEST ask from $2.50 to $3.30, never above $3.30 (his rule); asks come from IBKR's
+live quotes for a window of strikes (core/ibkr.py watch_chain), else TradingView's. Priced from that ask:
 
     stop = ask - stop%  (rounded up)   target A = ask + 20%   target B = ask + 40%
     risk = (ask - stop) x 2 x 100   (the card's figures; the exits are priced from the actual fill)
@@ -32,6 +33,7 @@ from core.trades import contract
 
 QQQ = "NASDAQ:QQQ"
 TOKEN_TTL_S = 10.0     # a preview's token is good for this long, once
+CHAIN_FRESH_S = 5.0    # an IBKR quote older than this isn't used to pick or price the ticket
 ASK_MOVE = 0.05        # confirm refuses if the ask moved more than this (a fraction) since the preview
 FRESH_S = 25.0         # a reading older than this is too old to buy on (the watcher re-sends every 20 s)
 STOP_PCT = (1, 50)     # the stop % the ticket accepts
@@ -66,7 +68,7 @@ class TicketDesk:
         return round(self.cfg["entry_stop_pct"] * 100, 6)
 
     def preview(self, side, qty, stop_pct, snap: dict, now: float, pending: dict | None = None,
-                ibkr: dict | None = None) -> dict:
+                ibkr: dict | None = None, chain: dict | None = None) -> dict:
         self.tickets.clear()  # one ticket at a time: a new preview voids the last
         if stop_pct is None:
             stop_pct = self.stop_pct_default()
@@ -79,12 +81,9 @@ class TicketDesk:
         err = self._refusal(snap, now, pending, ibkr)
         if err:
             return {"error": err}
-        symbol, err = self._symbol(side, snap, now)
+        symbol, ask, err = self._pick(side, self._book(snap, chain, now), now)
         if err:
             return {"error": err}
-        ask = self._ask(symbol, snap)
-        if ask is None:
-            return {"error": f"No price for {self._name(symbol)} yet. Try again in a moment."}
         stop, pt1, pt2 = self._prices(ask, qty, stop_pct)
         if stop >= ask:
             return {"error": "That stop is at the ask; widen it."}
@@ -95,7 +94,7 @@ class TicketDesk:
         return t
 
     def confirm(self, token: str, snap: dict, now: float, pending: dict | None = None,
-                ibkr: dict | None = None) -> tuple[dict | None, str | None]:
+                ibkr: dict | None = None, chain: dict | None = None) -> tuple[dict | None, str | None]:
         """The IBKR entry {"contract", "qty", "stop_pct" (a fraction), "req"}, or why not."""
         t = self.tickets.pop(str(token), None)  # single use, whatever happens next
         if t is None or not 0 <= now - t["at"] <= TOKEN_TTL_S:
@@ -103,15 +102,14 @@ class TicketDesk:
         err = self._refusal(snap, now, pending, ibkr)  # every rule again, against the reading now
         if err:
             return None, err
-        symbol, err = self._symbol(t["side"], snap, now)
-        if err:
-            return None, err
-        if symbol != t["symbol"]:
-            return None, f"The at-the-money strike moved to {self._name(symbol)}. Preview again."
-        # his choice was percentages: price the legs from the ask now, unless it moved too far from the card he saw
-        ask = self._ask(symbol, snap)
+        symbol = t["symbol"]  # the contract on the card he confirmed
+        # his choice was percentages: price from the ask now, unless it moved too far from the card he saw
+        ask = self._ask(symbol, self._book(snap, chain, now))
         if ask is None or abs(ask - t["ask"]) > ASK_MOVE * t["ask"] + 1e-9:
             return None, "Price moved, preview again."
+        lo, hi = self._band()
+        if not lo - 1e-9 <= ask <= hi + 1e-9:
+            return None, f"{self._name(symbol)} is now {ask:.2f}, outside ${lo:.2f}-${hi:.2f}. Preview again."
         stop, _, _ = self._prices(ask, t["qty"], t["stop_pct"])
         if stop >= ask:
             return None, "Price moved, preview again."
@@ -133,14 +131,57 @@ class TicketDesk:
         day = datetime.fromtimestamp(now, ET).date()
         return [atm_symbol(s, last, day) for s in SIDES] if isinstance(last, (int, float)) and last > 0 else []
 
-    def quotes(self, snap: dict, now: float) -> list[dict]:
-        """What the ticket shows quoted: today's ATM call and put, bid and ask."""
+    def quotes(self, snap: dict, now: float, chain: dict | None = None) -> list[dict]:
+        """What the ticket shows: the call and the put it would pick now (highest ask in the band), bid and ask."""
+        book = self._book(snap, chain, now)
         out = []
-        for sym in self.watch_symbols(snap, now) or []:
-            q = (snap.get("quotes") or {}).get(sym) or {}
-            side = contract(sym).get("right", "")
-            out.append({"side": side, "name": self._name(sym), "bid": q.get("bid"), "ask": q.get("ask")})
+        if not any(contract(k)["kind"] == "option" for k in book):
+            return out  # no option prices yet
+        for side in SIDES:
+            sym, ask, _ = self._pick(side, book, now)
+            if sym:
+                out.append({"side": side, "name": self._name(sym), "bid": book[sym].get("bid"), "ask": ask})
+            else:
+                lo, hi = self._band()
+                out.append({"side": side, "name": f"no {side} at ${lo:.2f}-${hi:.2f}", "bid": None, "ask": None})
         return out
+
+    def _band(self) -> tuple[float, float]:
+        ib = self.cfg["ibkr"]
+        return ib["entry_ask_min"], ib["entry_ask_max"]
+
+    def _book(self, snap: dict, chain: dict | None, now: float) -> dict:
+        """Today's QQQ option quotes {symbol: {"bid","ask"}}: TradingView's, overridden by IBKR's fresh ones."""
+        day = datetime.fromtimestamp(now, ET).strftime("%y%m%d")
+        book = {s: q for s, q in (snap.get("quotes") or {}).items() if str(s).startswith(f"OPRA:QQQ{day}") and q}
+        for s, q in (chain or {}).items():
+            if str(s).startswith(f"OPRA:QQQ{day}") and now - q.get("at", 0) <= CHAIN_FRESH_S:
+                book[s] = q
+        return book
+
+    def _pick(self, side: str, book: dict, now: float) -> tuple[str | None, float | None, str | None]:
+        """Today's call (or put) with the highest ask from the band's low to its high; never above it."""
+        lo, hi = self._band()
+        right = "C" if side == "call" else "P"
+        asks = []
+        for sym, q in book.items():
+            c = contract(sym)
+            a = self._num(q.get("ask"))
+            if c["kind"] == "option" and c["right"][:1].upper() == right and a:
+                asks.append((a, sym))
+        ok = [(a, s) for a, s in asks if lo - 1e-9 <= a <= hi + 1e-9]
+        if ok:
+            a, s = max(ok, key=lambda x: (x[0], -abs(float(contract(x[1])["strike"]))))
+            return s, a, None
+        if not asks:
+            return None, None, f"No prices for today's QQQ {side}s yet. Try again in a moment."
+        a, s = min(asks, key=lambda x: min(abs(x[0] - lo), abs(x[0] - hi)))
+        return None, None, (f"No QQQ {side} is priced ${lo:.2f}-${hi:.2f} right now (nearest: {self._name(s)} at "
+                            f"{a:.2f}).")
+
+    @staticmethod
+    def _num(x):
+        return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 else None
 
     def _prices(self, ask: float, qty: int, stop_pct: float) -> tuple[float, float, float]:
         """(stop, target A, target B) from an ask: the stop % below it, +20% / +40% above it (his rules)."""
@@ -187,8 +228,8 @@ class TicketDesk:
         return atm_symbol(side, last, datetime.fromtimestamp(now, ET).date()), None
 
     @staticmethod
-    def _ask(symbol: str, snap: dict) -> float | None:
-        ask = ((snap.get("quotes") or {}).get(symbol) or {}).get("ask")
+    def _ask(symbol: str, book: dict) -> float | None:
+        ask = (book.get(symbol) or {}).get("ask")
         return float(ask) if isinstance(ask, (int, float)) and not isinstance(ask, bool) and ask > 0 else None
 
     @staticmethod

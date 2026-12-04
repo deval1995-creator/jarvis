@@ -18,6 +18,7 @@ import asyncio
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -304,6 +305,9 @@ class TradeWatcher:
         self._ibq: asyncio.Queue = asyncio.Queue()
         self._quote_watched: int | None = None
         self._refused = ""  # why IBKR refused the last ticket buy
+        self.chain: dict[str, dict] = {}  # IBKR's live quotes for a window of today's strikes, by TradingView symbol
+        self._chain_centre: tuple | None = None
+        self._chain_bc = 0.0  # last broadcast caused by a chain quote (they're frequent)
 
     def status(self) -> dict:
         s = dict(self.tracker.state)
@@ -350,6 +354,14 @@ class TradeWatcher:
 
     async def ibkr_step(self, ev: dict | None, now: float | None = None) -> None:
         now = now or time.time()
+        if ev is not None and ev.get("kind") == "chain_quote":  # a strike's live quote: the ticket's prices
+            sym = self.link.tv_symbol(ev)
+            self.chain[sym] = {"bid": ev["bid"], "ask": ev["ask"], "at": now, "con_id": ev["con_id"]}
+            self.ibkr.bids[ev["con_id"]] = ev["bid"] or self.ibkr.bids.get(ev["con_id"])
+            if self.broadcast and now - self._chain_bc >= 1.0:  # at most once a second
+                self._chain_bc = now
+                await self.broadcast({"type": "position", **self.status()})
+            return
         before = json.dumps(self._public(), sort_keys=True, default=str)
         if ev is None:
             acts, events = self._rules_call(lambda n: self.ibkr.tick(n), now)
@@ -403,9 +415,31 @@ class TradeWatcher:
                                      "text": f"Sir, IBKR refused an order ({a['act']}): {e}",
                                      "say": "Sir, IBKR refused one of my orders. Check your stops."})
 
-    def _quotes(self) -> list[dict]:
+    def _snap_time(self) -> float:
+        """The time of TradingView's latest reading (what "today" means for the ticket), else now."""
         at = self.snap.get("at")
-        return self.desk.quotes(self.snap, at / 1000 if isinstance(at, (int, float)) else time.time())
+        return at / 1000 if isinstance(at, (int, float)) else time.time()
+
+    def _quotes(self) -> list[dict]:
+        return self.desk.quotes(self.snap, self._snap_time(), self.chain)
+
+    async def _watch_chain(self, snap: dict) -> None:
+        """Keep IBKR streaming a window of today's strikes around QQQ's price, for the ticket's $2.50-$3.30 pick."""
+        last = ((snap.get("quotes") or {}).get("NASDAQ:QQQ") or {}).get("last")
+        st = self.link.status()
+        if not isinstance(last, (int, float)) or last <= 0 or st["state"] != "up":
+            return
+        k = math.floor(last + 0.5)
+        expiry = datetime.fromtimestamp(self._snap_time(), ET).strftime("%Y%m%d")
+        if self._chain_centre == (expiry, k):
+            return
+        self._chain_centre = (expiry, k)
+        strikes = [("C", float(x)) for x in range(k - 3, k + 11)] + [("P", float(x)) for x in range(k - 10, k + 4)]
+        try:
+            await self.link.watch_chain(expiry, strikes)
+        except Exception:
+            log.exception("ibkr: couldn't stream the strike window")
+            self._chain_centre = None
 
     async def handle(self, snap: dict) -> None:
         if snap.get("type") == "result" and str(snap.get("req", "")).startswith("watch-"):
@@ -420,6 +454,7 @@ class TradeWatcher:
         else:
             self.snap = snap
             await self._watch(snap)
+            await self._watch_chain(snap)
             ibkr_sym = self._ibkr_symbol()
             rules_snap = snap
             if ibkr_sym:
@@ -478,12 +513,13 @@ class TradeWatcher:
     async def ticket(self, side, qty, stop_pct, now: float | None = None) -> dict:
         """The HUD's entry ticket: a preview with a single-use token (core/trade_entry.py)."""
         return self.desk.preview(side, qty, stop_pct, self.snap, now or time.time(), pending=self.ibkr.trade,
-                                 ibkr=self.ibkr_view())
+                                 ibkr=self.ibkr_view(), chain=self.chain)
 
     async def confirm_ticket(self, token: str, now: float | None = None) -> dict:
         """Deval clicked Confirm: every rule is checked again on the latest reading, then ONE BUY goes to IBKR."""
         now = now or time.time()
-        entry, err = self.desk.confirm(token, self.snap, now, pending=self.ibkr.trade, ibkr=self.ibkr_view())
+        entry, err = self.desk.confirm(token, self.snap, now, pending=self.ibkr.trade, ibkr=self.ibkr_view(),
+                                       chain=self.chain)
         if err:
             return {"ok": False, "error": err}
         log.info("trade entry: %s", entry)

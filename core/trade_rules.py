@@ -71,7 +71,9 @@ DEFAULTS = {
              "auto_protect": True, "entry_fill_s": 5.0, "reconnect_s": 5.0,
              # his 2-contract rules (3 Dec 2026): A target +20%, B target +40%, both stops -15% (entry_stop_pct);
              # after A's target, B's stop to the entry price + runner_be_offset
-             "target_a": 0.20, "target_b": 0.40, "runner_be_offset": 0.0},
+             "target_a": 0.20, "target_b": 0.40, "runner_be_offset": 0.0,
+             # the ticket's contract: today's call/put with the HIGHEST ask from entry_ask_min to entry_ask_max
+             "entry_ask_min": 2.50, "entry_ask_max": 3.30},
 }
 
 SIZES = (1, 2, 3)

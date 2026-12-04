@@ -156,8 +156,9 @@ paper account.
 What you do:
 
 1. Click **CALL** or **PUT** (always **2** contracts), and set the stop % (default 15, from
-   `entry_stop_pct`). Jarvis keeps today's at-the-money QQQ call and put priced (from TradingView), so the card
-   appears at once.
+   `entry_stop_pct`). The ticket picks today's QQQ call (or put) with the **highest ask from $2.50 to $3.30, never
+   above $3.30** (`entry_ask_min` / `entry_ask_max`). Jarvis streams live bid/ask for a window of strikes from IBKR
+   (your main login), so the card appears at once; if nothing is in the band it says so and shows the nearest.
 2. Read the confirm card: the contract, the ask, the stops, target A, target B and the risk.
 3. Click **Confirm** (or Cancel).
 

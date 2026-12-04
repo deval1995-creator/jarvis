@@ -39,6 +39,15 @@ class FakeIB:
     def reqAutoOpenOrders(self, on):
         self.auto_open = on
 
+    def reqMktData(self, c, *a):
+        t = type("Ticker", (), {})()
+        t.contract, t.bid, t.ask, t.updateEvent = c, float("nan"), float("nan"), Ev()
+        self.tickers = getattr(self, "tickers", []) + [t]
+        return t
+
+    def cancelMktData(self, c):
+        self.cancelled_md = getattr(self, "cancelled_md", []) + [c.strike]
+
     async def connectAsync(self, host, port, clientId, timeout=4, **kw):
         self.connected_with = (host, port, clientId)
 
@@ -227,3 +236,22 @@ def test_client_0_binds_his_tws_orders():
     link, _ = link_with(fake, client_id=0)
     asyncio.run(link.connect_once())
     assert fake.connected_with[2] == 0 and fake.auto_open is True
+
+
+
+def test_watch_chain_streams_quotes_and_drops_old_strikes():
+    fake = FakeIB()
+    link, events = link_with(fake)
+
+    async def go():
+        await link.connect_once()
+        await link.watch_chain("20261203", [("C", 672.0), ("C", 673.0)])
+        t = fake.tickers[0]
+        t.bid, t.ask = 3.05, 3.08
+        t.updateEvent.emit(t)
+        await link.watch_chain("20261203", [("C", 673.0), ("C", 674.0)])  # 672 no longer wanted
+    asyncio.run(go())
+    q = [e for e in events if e["kind"] == "chain_quote"]
+    assert q == [{"kind": "chain_quote", "con_id": 111, "expiry": "20261203", "right": "C", "strike": 672.0,
+                  "bid": 3.05, "ask": 3.08}]
+    assert fake.cancelled_md == [672.0] and len(fake.tickers) == 3

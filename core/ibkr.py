@@ -22,7 +22,7 @@ QUIET = {2100, 2104, 2106, 2107, 2108, 2119, 2150, 2158, 10091, 10167, 10168, 21
 
 
 def _num(x):
-    return None if x is None or x >= UNSET / 2 else float(x)
+    return None if x is None or x != x or x >= UNSET / 2 else float(x)  # x != x: NaN
 
 
 class IbkrLink:
@@ -246,6 +246,36 @@ class IbkrLink:
             if bid and bid > 0:
                 self.on_event({"kind": "quote", "con_id": con_id, "bid": bid, "ask": ask})
         ticker.updateEvent += push
+
+    async def watch_chain(self, expiry: str, strikes: list) -> None:
+        """Stream bid/ask for today's QQQ options at these (right, strike)s as `chain_quote` events (the ticket picks
+        from them); strikes no longer wanted stop streaming."""
+        from ib_async import Option
+        if self.ib is None:
+            return
+        chain = getattr(self, "_chain", {})
+        want = {(r, float(k)) for r, k in strikes}
+        for key in [k for k in chain if k not in want]:
+            try:
+                self.ib.cancelMktData(chain.pop(key).contract)
+            except Exception:
+                log.debug("ibkr: cancelMktData failed", exc_info=True)
+        new = [Option("QQQ", expiry, k, r, "SMART", currency="USD", tradingClass="QQQ") for r, k in sorted(want - set(chain))]
+        if new:
+            await self.ib.qualifyContractsAsync(*new)
+        for con in new:
+            if not con.conId:
+                continue  # no such strike today
+            tk = self.ib.reqMktData(con, "", False, False)
+            chain[(con.right[:1], float(con.strike))] = tk
+
+            def push(t, con=con):
+                bid, ask = _num(t.bid), _num(t.ask)
+                if ask and ask > 0:
+                    self.on_event({"kind": "chain_quote", "con_id": con.conId, "expiry": expiry, "right": con.right[:1],
+                                   "strike": float(con.strike), "bid": bid, "ask": ask})
+            tk.updateEvent += push
+        self._chain = chain
 
     @staticmethod
     def tv_symbol(contract: dict) -> str:

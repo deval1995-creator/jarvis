@@ -180,8 +180,10 @@ class IbkrLink:
             return
         if act == "buy":
             k = action["contract"]
-            con = Option("QQQ", k["expiry"], k["strike"], k["right"], "SMART", currency="USD", tradingClass="QQQ")
-            await ib.qualifyContractsAsync(con)
+            con = self._contracts.get(k.get("con_id")) if k.get("con_id") else None  # known: no round trip to IBKR
+            if con is None:
+                con = Option("QQQ", k["expiry"], k["strike"], k["right"], "SMART", currency="USD", tradingClass="QQQ")
+                await ib.qualifyContractsAsync(con)
             if not con.conId:
                 raise RuntimeError("IBKR doesn't know that contract")
             o = Order(action="BUY", orderType="MKT", totalQuantity=action["qty"])
@@ -268,6 +270,7 @@ class IbkrLink:
                 continue  # no such strike today
             tk = self.ib.reqMktData(con, "", False, False)
             chain[(con.right[:1], float(con.strike))] = tk
+            self._contracts[con.conId] = con  # a ticket buy of it needs no second lookup
 
             def push(t, con=con):
                 bid, ask = _num(t.bid), _num(t.ask)

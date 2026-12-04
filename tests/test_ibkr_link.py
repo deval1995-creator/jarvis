@@ -255,3 +255,24 @@ def test_watch_chain_streams_quotes_and_drops_old_strikes():
     assert q == [{"kind": "chain_quote", "con_id": 111, "expiry": "20261203", "right": "C", "strike": 672.0,
                   "bid": 3.05, "ask": 3.08}]
     assert fake.cancelled_md == [672.0] and len(fake.tickers) == 3
+
+
+
+def test_buy_with_a_known_contract_id_skips_the_lookup():
+    fake = FakeIB()
+    link, events = link_with(fake)
+    looked = []
+
+    async def go():
+        await link.connect_once()
+        await link.watch_chain("20261204", [("P", 659.0)])  # the ticket's quotes already know this contract
+        real = fake.qualifyContractsAsync
+
+        async def counting(*cs):
+            looked.append(cs)
+            return await real(*cs)
+        fake.qualifyContractsAsync = counting
+        await link.execute({"act": "buy", "key": "b", "qty": 2,
+                            "contract": {"con_id": 111, "expiry": "20261204", "right": "P", "strike": 659.0}})
+    asyncio.run(go())
+    assert looked == [] and fake.placed[-1][1].action == "BUY" and fake.placed[-1][0].conId == 111

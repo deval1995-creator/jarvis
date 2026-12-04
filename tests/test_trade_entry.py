@@ -492,3 +492,40 @@ def test_chain_quotes_reach_the_ticket():
                                  "strike": float(k), "bid": round(a - 0.02, 2), "ask": a}, now=NOW))
     t = asyncio.run(w.ticket("call", 2, 15, now=NOW + 1))
     assert t["symbol"] == C(658) and t["ask"] == 3.10
+
+
+
+# ---------- 4 Dec live trade: a duplicate "Closed" from the TradingView tracker; a slow entry ----------
+
+def test_no_second_closed_announcement_after_an_ibkr_trade():
+    w, _ = watcher()
+    said = []
+
+    async def announce(title, text, level="info", speak=None):
+        said.append(text)
+    w.announce = announce
+    protected(w)  # his 2 x QQQ 656 Call, managed by the IBKR trade manager
+    pos = {"id": "p", "symbol": CALL, "name": CALL, "qty": 2, "side": "long", "avg": 2.64, "pl": 0, "last": 2.64}
+    asyncio.run(w.handle(snap([pos])))
+    ids = {r: i for i, r in enumerate(["PT1", "stopA", "PT2", "runner"], start=500)}
+    for r, oid in ids.items():
+        w.ibkr.on_event({"kind": "placed", "key": w.ibkr.trade["exits"][r]["key"], "order_id": oid, "con_id": 111}, NOW)
+    for r, px in (("PT1", 3.17), ("PT2", 3.70)):
+        asyncio.run(w.ibkr_step({"kind": "exec", "exec_id": f"x{r}", "order_id": ids[r], "ref": "jarvis", "contract": OPT,
+                                 "side": "SLD", "qty": 1, "price": px}, now=NOW + 5))
+    assert not w.ibkr.active()
+    said.clear()
+    asyncio.run(w.handle(snap([], now=NOW + 11)))  # TradingView sees the position gone, its fill not yet...
+    assert CALL in w.tracker.pending_exits
+    w.tracker.pending_exits[CALL]["until"] = 0     # (its wait runs on the real clock: end it)
+    asyncio.run(w.handle(snap([], now=NOW + 12)))  # ...and it announces when it stops waiting
+    assert said == []  # the IBKR manager already said "Closed"
+
+
+def test_ticket_entry_carries_the_contract_id_from_ibkr_quotes():
+    q = {"NASDAQ:QQQ": {"last": 656.4}}
+    chain = {C(657): {"bid": 3.05, "ask": 3.08, "at": NOW - 1, "con_id": 7657}}
+    d = TicketDesk(CFG)
+    t = d.preview("call", 2, 15, snap(quotes=q), NOW, chain=chain)
+    entry, err = d.confirm(t["token"], snap(quotes=q), NOW + 1, chain=chain)
+    assert err is None and entry["contract"]["con_id"] == 7657  # no second lookup at IBKR before the buy

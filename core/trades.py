@@ -273,7 +273,7 @@ class Tracker:
         at = f" at {price(avg)}" if avg is not None else ""
         text = f"{how}: {what}{at}" + (f", {money(pl)}" if pl is not None else "")
         say = f"{how}, sir: {what}{at}" + (f", {money(pl, spoken=True)}" if pl is not None else "") + "."
-        return {"kind": "exit", "title": "Trade closed", "text": text + ".", "say": say,
+        return {"kind": "exit", "symbol": old["symbol"], "title": "Trade closed", "text": text + ".", "say": say,
                 "level": "info" if (pl or 0) >= 0 else "warn"}
 
 
@@ -332,6 +332,17 @@ class TradeWatcher:
         c = t and t.get("contract")
         return self.link.tv_symbol(c) if c and c.get("con_id") else None
 
+    def _ibkr_quiet_symbol(self) -> str | None:
+        """The contract whose announcements are the IBKR manager's: the one it holds, and for 2 minutes after its trade
+        ends (TradingView's tracker sees the close seconds later and would say "Closed" again, with a partial figure)."""
+        now = time.time()  # the same clock as TradingView's tracker
+        sym = self._ibkr_symbol()
+        if sym:
+            self._ibkr_recent = (sym, now + 120)
+            return sym
+        recent = getattr(self, "_ibkr_recent", None)
+        return recent[0] if recent and now < recent[1] else None
+
     def _ibkr_push(self, ev: dict) -> None:
         """IbkrLink's callback: never waits, just queues."""
         self._ibq.put_nowait(ev)
@@ -374,6 +385,7 @@ class TradeWatcher:
                     acts, events = acts + more_a, events + more_e
                 except Exception:
                     log.exception("ibkr: reconcile failed")
+        self._ibkr_quiet_symbol()  # remember the contract while its trade is still on
         await self._ibkr_send(acts)
         t = self.ibkr.trade
         cid = t and t["contract"].get("con_id")
@@ -471,11 +483,12 @@ class TradeWatcher:
                               "working": [o for o in snap.get("working") or [] if o.get("symbol") != ibkr_sym]}
             managed = self.rules.plan.symbol if self.rules.plan else None  # before the step, which may end the plan
             actions, rule_events = self._rules_call(self.rules.step, rules_snap)
+            quiet = self._ibkr_quiet_symbol()
 
             def theirs(e: dict) -> bool:
                 """The rules announce their own sales ("PT1 sold ..."), so don't also say "Trimmed the position";
                 the IBKR manager announces everything about its contract."""
-                if ibkr_sym and e.get("symbol") == ibkr_sym:
+                if quiet and e.get("symbol") == quiet:
                     return True
                 return bool(managed) and e.get("symbol") == managed and e["kind"] == "resize" and e.get("down")
 

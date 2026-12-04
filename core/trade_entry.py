@@ -116,7 +116,8 @@ class TicketDesk:
         c = contract(symbol)
         if c["kind"] != "option":
             return None, "IBKR entries are QQQ options only."
-        entry = {"contract": {"con_id": None, "expiry": "20" + c["expiry"], "right": "C" if c["right"] == "call" else "P",
+        con_id = (self._book(snap, chain, now).get(symbol) or {}).get("con_id")  # known from IBKR's quotes: no lookup
+        entry = {"contract": {"con_id": con_id, "expiry": "20" + c["expiry"], "right": "C" if c["right"] == "call" else "P",
                               "strike": float(c["strike"])},
                  "qty": t["qty"], "stop_pct": t["stop_pct"] / 100, "req": f"enter-{next(self._req)}"}
         self.entry = entry

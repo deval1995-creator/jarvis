@@ -15,11 +15,11 @@
 
   // api: (path, opts) => Promise<json>, with the token. box: the element the ticket lives in.
   window.JarvisTicket = function (api, box) {
-    let side = "call", timer = null, built = false;
+    let side = "call", timer = null, built = false, live = null;  // live: the open card's fields, re-priced each second
     const qty = 2;  // his rules: always 2 contracts
     const parts = {};
 
-    function close() { clearTimeout(timer); timer = null; parts.card.replaceChildren(); }
+    function close() { clearTimeout(timer); timer = null; live = null; parts.card.replaceChildren(); }
 
     function build(st) {
       built = true;
@@ -53,23 +53,36 @@
       close();
       const card = el("div", "t-card");
       const g = el("div", "pos-grid");
-      const line = (k, v) => g.append(el("span", "k", k), el("span", "v", v), el("span", "d", ""));
-      line("Ask", px(t.ask)); line("Stops", px(t.stop)); line("Target A", px(t.pt1)); line("Target B", px(t.pt2));
-      line("Risk", usd(t.risk));
+      const line = (k, v) => { const s = el("span", "v", v); g.append(el("span", "k", k), s, el("span", "d", "")); return s; };
+      const f = { bidask: line("Bid / Ask", `${px(t.bid)} / ${px(t.ask)}`), stop: line("Stops", px(t.stop)),
+        pt1: line("Target A", px(t.pt1)), pt2: line("Target B", px(t.pt2)), risk: line("Risk", usd(t.risk)) };
+      const warn = el("div", "t-err");
       const btns = el("div", "t-row");
       const ok = el("button", "primary", "Confirm"), no = el("button", "", "Cancel");
       no.onclick = () => close();
       ok.onclick = async () => {
-        ok.disabled = true; no.disabled = true;  // one post per token
+        ok.disabled = true; no.disabled = true; if (live) live.sent = true;  // one post per token
         try {
           const res = await api("/api/trade_ticket/confirm", { method: "POST", body: JSON.stringify({ token: t.token }) });
           close(); if (!res.ok) parts.err.textContent = res.error || "Not placed.";
         } catch (e) { close(); parts.err.textContent = e.message; }
       };
       btns.append(ok, no);
-      card.append(el("div", "t-title", `${side.toUpperCase()} · ${t.qty} × ${t.name || t.symbol}`), g, btns);
+      live = { token: t.token, f, warn, ok };
+      card.append(el("div", "t-title", `${side.toUpperCase()} · ${t.qty} × ${t.name || t.symbol}`), g, warn, btns);
       parts.card.append(card);
       timer = setTimeout(close, 10000);  // the token dies after 10 s
+    }
+
+    // the open card, from the Core's live re-pricing (what Confirm would place now)
+    function track(st) {
+      const c = st.ticket && st.ticket.card;
+      if (!live || !c || c.token !== live.token) return;
+      live.f.bidask.textContent = `${px(c.bid)} / ${px(c.ask)}`;
+      live.f.stop.textContent = px(c.stop); live.f.pt1.textContent = px(c.pt1); live.f.pt2.textContent = px(c.pt2);
+      live.f.risk.textContent = usd(c.risk);
+      live.warn.textContent = c.warn || "";
+      if (!live.sent) live.ok.disabled = !!c.warn;
     }
 
     function quotes(st) {
@@ -110,6 +123,7 @@
       const busy = !flat || !up || ib.state === "entering" || ib.state === "managing";
       box.hidden = false;
       quotes(st);
+      track(st);
       box.querySelectorAll("button, input").forEach((n) => { if (!parts.card.contains(n)) n.disabled = busy; });
       if (busy) close();
       parts.msg.textContent = r.state === "entering" && flat ? entering(r) : "";  // (old TradingView entries)

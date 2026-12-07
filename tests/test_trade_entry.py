@@ -1,4 +1,5 @@
 import asyncio
+import time
 from datetime import date, datetime
 
 from fastapi.testclient import TestClient
@@ -344,7 +345,7 @@ def test_api_ticket_routes_need_the_token(tmp_path):
         assert r.status_code == 200 and "error" in r.json()  # no account reading yet
         r = c.post("/api/trade_ticket", json={"side": "call", "qty": 2}, headers=h)  # stop % optional
         assert r.status_code == 200 and "error" in r.json()
-        assert c.get("/api/position", headers=h).json()["ticket"] == {"stop_pct_default": 15.0, "quotes": []}
+        assert c.get("/api/position", headers=h).json()["ticket"] == {"stop_pct_default": 15.0, "quotes": [], "card": None}
         r = c.post("/api/trade_ticket/confirm", json={"token": "x"}, headers=h)
         assert r.status_code == 200 and r.json() == {"ok": False, "error": "ticket expired"}
     conn.close()
@@ -529,3 +530,56 @@ def test_ticket_entry_carries_the_contract_id_from_ibkr_quotes():
     t = d.preview("call", 2, 15, snap(quotes=q), NOW, chain=chain)
     entry, err = d.confirm(t["token"], snap(quotes=q), NOW + 1, chain=chain)
     assert err is None and entry["contract"]["con_id"] == 7657  # no second lookup at IBKR before the buy
+
+
+# ---------- 7 Dec: the confirm card follows the live price; the strike window follows IBKR, not a stale QQQ ----------
+
+def test_open_card_follows_the_live_ask():
+    q = {"NASDAQ:QQQ": {"last": 656.4}}
+    d = TicketDesk(CFG)
+    t = d.preview("call", 2, 15, snap(quotes=q), NOW, chain={C(657): {"bid": 3.05, "ask": 3.08, "at": NOW}})
+    live = {C(657): {"bid": 3.10, "ask": 3.12, "at": NOW + 2}}
+    c = d.card(snap(quotes=q), NOW + 2, chain=live)
+    stop, a, b = d._prices(3.12, 2, 15)
+    assert c["token"] == t["token"] and (c["bid"], c["ask"]) == (3.10, 3.12)
+    assert (c["stop"], c["pt1"], c["pt2"]) == (stop, a, b) and c["risk"] == round((3.12 - stop) * 200, 2)
+    assert c["warn"] is None
+
+
+def test_open_card_warns_when_confirm_would_refuse():
+    q = {"NASDAQ:QQQ": {"last": 656.4}}
+    d = TicketDesk(CFG)
+    d.preview("call", 2, 15, snap(quotes=q), NOW, chain={C(657): {"bid": 2.95, "ask": 3.00, "at": NOW}})
+    moved = d.card(snap(quotes=q), NOW + 1, chain={C(657): {"bid": 3.18, "ask": 3.20, "at": NOW + 1}})
+    assert "preview again" in moved["warn"].lower()
+    gone = d.card(snap(quotes=q), NOW + 1, chain={})
+    assert gone["ask"] is None and gone["warn"]
+    assert d.card(snap(quotes=q), NOW + 11, chain={}) is None  # the token died
+
+
+def test_status_carries_the_open_card(monkeypatch):
+    monkeypatch.setattr(tr.time, "time", lambda: NOW + 1)  # status() reads the wall clock
+    w, _ = watcher()
+    asyncio.run(w.handle(snap(quotes={"NASDAQ:QQQ": {"last": 656.4}})))
+    asyncio.run(w.ibkr_step({"kind": "chain_quote", "con_id": 958, "expiry": "20261130", "right": "C",
+                             "strike": 658.0, "bid": 3.08, "ask": 3.10}, now=NOW))
+    assert w.status()["ticket"]["card"] is None
+    t = asyncio.run(w.ticket("call", 2, 15, now=NOW))
+    asyncio.run(w.ibkr_step({"kind": "chain_quote", "con_id": 958, "expiry": "20261130", "right": "C",
+                             "strike": 658.0, "bid": 3.11, "ask": 3.13}, now=NOW + 1))
+    card = w.status()["ticket"]["card"]
+    assert card["token"] == t["token"] and card["ask"] == 3.13
+
+
+def test_strike_window_recentres_on_ibkr_prices_when_qqq_is_stale():
+    w, _ = watcher()
+    asyncio.run(w.handle(snap(quotes={"NASDAQ:QQQ": {"last": 654.2}})))  # TradingView: yesterday's price
+    first = [a for a in w.link.done if a["act"] == "watch_chain"][-1]
+    assert min(k for r, k in first["strikes"] if r == "C") == 651
+    # IBKR: at 651 the call is 2.50 and the put 5.47, so QQQ is really about 651 + 2.50 - 5.47 = 648.0
+    for r, a in (("C", 2.50), ("P", 5.47)):
+        asyncio.run(w.ibkr_step({"kind": "chain_quote", "con_id": 1 if r == "C" else 2, "expiry": "20261130",
+                                 "right": r, "strike": 651.0, "bid": round(a - 0.04, 2), "ask": a}, now=NOW))
+    asyncio.run(w.handle(snap(quotes={"NASDAQ:QQQ": {"last": 654.2}})))
+    last = [a for a in w.link.done if a["act"] == "watch_chain"][-1]
+    assert min(k for r, k in last["strikes"] if r == "C") == 645  # centred on 648

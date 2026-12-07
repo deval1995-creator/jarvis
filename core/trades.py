@@ -316,7 +316,8 @@ class TradeWatcher:
         s["updated"] = self.tracker.updated or None
         s["rules"] = self.rules.public()
         # pre-fills the ticket's stop %; the quotes are what the ticket shows (the ATM call and put, bid/ask)
-        s["ticket"] = {"stop_pct_default": self.desk.stop_pct_default(), "quotes": self._quotes()}
+        s["ticket"] = {"stop_pct_default": self.desk.stop_pct_default(), "quotes": self._quotes(),
+                       "card": self.desk.card(self.snap, time.time(), self.chain)}  # the open preview, live
         s["ibkr"] = {**self.ibkr.public(), "link": self.link.status()}
         return s
 
@@ -435,9 +436,27 @@ class TradeWatcher:
     def _quotes(self) -> list[dict]:
         return self.desk.quotes(self.snap, self._snap_time(), self.chain)
 
+    def _chain_price(self) -> float | None:
+        """QQQ's price implied by IBKR's own option quotes (strike + call - put, at the strike where they're closest).
+        TradingView's QQQ last can be stale (before the open it's yesterday's), which would centre the window wrong."""
+        now = self._snap_time()
+        day = datetime.fromtimestamp(now, ET).strftime("%y%m%d")
+        mids = {}
+        for sym, q in self.chain.items():
+            if not sym.startswith(f"OPRA:QQQ{day}") or now - q.get("at", 0) > 5.0:
+                continue
+            b, a = q.get("bid"), q.get("ask")
+            if not (isinstance(a, (int, float)) and a > 0):
+                continue
+            right, strike = sym[len(f"OPRA:QQQ{day}")], float(sym[len(f"OPRA:QQQ{day}") + 1:])
+            mids[(right, strike)] = (a + b) / 2 if isinstance(b, (int, float)) and b > 0 else a
+        pairs = [(abs(mids[("C", k)] - mids[("P", k)]), k + mids[("C", k)] - mids[("P", k)])
+                 for (r, k) in mids if r == "C" and ("P", k) in mids]
+        return min(pairs)[1] if pairs else None
+
     async def _watch_chain(self, snap: dict) -> None:
         """Keep IBKR streaming a window of today's strikes around QQQ's price, for the ticket's $2.50-$3.30 pick."""
-        last = ((snap.get("quotes") or {}).get("NASDAQ:QQQ") or {}).get("last")
+        last = self._chain_price() or ((snap.get("quotes") or {}).get("NASDAQ:QQQ") or {}).get("last")
         st = self.link.status()
         if not isinstance(last, (int, float)) or last <= 0 or st["state"] != "up":
             return

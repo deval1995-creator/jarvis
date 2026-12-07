@@ -88,7 +88,8 @@ class TicketDesk:
         if stop >= ask:
             return {"error": "That stop is at the ask; widen it."}
         token = secrets.token_urlsafe(16)
-        t = {"token": token, "symbol": symbol, "name": self._name(symbol), "qty": qty, "ask": ask, "stop": stop,
+        bid = self._num((self._book(snap, chain, now).get(symbol) or {}).get("bid"))
+        t = {"token": token, "symbol": symbol, "name": self._name(symbol), "qty": qty, "bid": bid, "ask": ask, "stop": stop,
              "pt1": pt1, "pt2": pt2, "risk": round((ask - stop) * qty * 100, 2)}
         self.tickets[token] = {**t, "side": side, "stop_pct": stop_pct, "at": now}
         return t
@@ -131,6 +132,31 @@ class TicketDesk:
         last = ((snap.get("quotes") or {}).get(QQQ) or {}).get("last")
         day = datetime.fromtimestamp(now, ET).date()
         return [atm_symbol(s, last, day) for s in SIDES] if isinstance(last, (int, float)) and last > 0 else []
+
+    def card(self, snap: dict, now: float, chain: dict | None = None) -> dict | None:
+        """The open preview, re-priced from the live ask (Confirm prices the exits from the ask at that moment),
+        with why Confirm would refuse it now. None when no preview is open."""
+        t = next(iter(self.tickets.values()), None)
+        if t is None or not 0 <= now - t["at"] <= TOKEN_TTL_S:
+            return None
+        book = self._book(snap, chain, now)
+        q = book.get(t["symbol"]) or {}
+        ask = self._ask(t["symbol"], book)
+        out = {"token": t["token"], "bid": self._num(q.get("bid")), "ask": ask,
+               "stop": None, "pt1": None, "pt2": None, "risk": None, "warn": None}
+        if ask is None:
+            out["warn"] = "No live price for this contract."
+            return out
+        stop, pt1, pt2 = self._prices(ask, t["qty"], t["stop_pct"])
+        out.update(stop=stop, pt1=pt1, pt2=pt2, risk=round((ask - stop) * t["qty"] * 100, 2))
+        lo, hi = self._band()
+        if abs(ask - t["ask"]) > ASK_MOVE * t["ask"] + 1e-9:
+            out["warn"] = f"Moved more than 5% from {t['ask']:.2f}; preview again."
+        elif not lo - 1e-9 <= ask <= hi + 1e-9:
+            out["warn"] = f"Now outside ${lo:.2f}-${hi:.2f}; preview again."
+        elif stop >= ask:
+            out["warn"] = "Stop at the ask; preview again."
+        return out
 
     def quotes(self, snap: dict, now: float, chain: dict | None = None) -> list[dict]:
         """What the ticket shows: the call and the put it would pick now (highest ask in the band), bid and ask."""

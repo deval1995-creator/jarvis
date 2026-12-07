@@ -583,3 +583,23 @@ def test_strike_window_recentres_on_ibkr_prices_when_qqq_is_stale():
     asyncio.run(w.handle(snap(quotes={"NASDAQ:QQQ": {"last": 654.2}})))
     last = [a for a in w.link.done if a["act"] == "watch_chain"][-1]
     assert min(k for r, k in last["strikes"] if r == "C") == 645  # centred on 648
+
+
+def test_ticket_prices_stream_at_ibkr_speed_only_when_they_change():
+    w, _ = watcher()
+    sent = []
+
+    async def broadcast(msg):
+        sent.append(msg)
+    w.broadcast = broadcast
+    asyncio.run(w.handle(snap(quotes={"NASDAQ:QQQ": {"last": 656.4}})))
+
+    def tick(ask, dt):
+        asyncio.run(w.ibkr_step({"kind": "chain_quote", "con_id": 958, "expiry": "20261130", "right": "C",
+                                 "strike": 658.0, "bid": round(ask - 0.03, 2), "ask": ask}, now=NOW + dt))
+        return [m["ticket"]["quotes"][0]["ask"] for m in sent if m.get("type") == "ticket"]
+    assert tick(3.10, 0.0) == [3.10]
+    assert tick(3.11, 0.1) == [3.10]              # 100 ms later: held back
+    assert tick(3.12, 0.3) == [3.10, 3.12]        # 250 ms passed: the latest price goes out
+    assert tick(3.12, 0.6) == [3.10, 3.12]        # nothing on the ticket changed: nothing sent
+    assert tick(3.13, 0.9) == [3.10, 3.12, 3.13]

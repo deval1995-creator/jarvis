@@ -168,6 +168,8 @@ def fill_qty(f: dict) -> float:
     return float(f.get("filled") or f.get("qty") or 0)
 
 
+TICKET_PUSH_S = 0.25  # the ticket's prices go out at most this often (IBKR's own quote rate)
+
 class Tracker:
     """Keeps the last reading and works out what changed."""
 
@@ -308,6 +310,7 @@ class TradeWatcher:
         self.chain: dict[str, dict] = {}  # IBKR's live quotes for a window of today's strikes, by TradingView symbol
         self._chain_centre: tuple | None = None
         self._chain_bc = 0.0  # last broadcast caused by a chain quote (they're frequent)
+        self._ticket_bc = (0.0, "")  # (when, what) the ticket's prices were last pushed
 
     def status(self) -> dict:
         s = dict(self.tracker.state)
@@ -370,7 +373,13 @@ class TradeWatcher:
             sym = self.link.tv_symbol(ev)
             self.chain[sym] = {"bid": ev["bid"], "ask": ev["ask"], "at": now, "con_id": ev["con_id"]}
             self.ibkr.bids[ev["con_id"]] = ev["bid"] or self.ibkr.bids.get(ev["con_id"])
-            if self.broadcast and now - self._chain_bc >= 1.0:  # at most once a second
+            if self.broadcast:  # the ticket's prices, as fast as IBKR sends them (~4/s), only when they change
+                tk = {"quotes": self._quotes(), "card": self.desk.card(self.snap, now, self.chain)}
+                key = json.dumps(tk, sort_keys=True, default=str)
+                if key != self._ticket_bc[1] and now - self._ticket_bc[0] >= TICKET_PUSH_S:
+                    self._ticket_bc = (now, key)
+                    await self.broadcast({"type": "ticket", "ticket": tk})
+            if self.broadcast and now - self._chain_bc >= 1.0:  # the full status, at most once a second
                 self._chain_bc = now
                 await self.broadcast({"type": "position", **self.status()})
             return

@@ -104,6 +104,7 @@ function connect() {
     const ev = JSON.parse(e.data);
     if (ev.type === "ready") api("/api/position").then(render).catch(() => {});
     else if (ev.type === "position") render(ev);
+    else if (ev.type === "ticket") renderTicket.prices(ev.ticket);
     else if (ev.type === "announce") { $("said").textContent = `${ev.title}: ${ev.text}`; $("said").title = $("said").textContent;
                                        $("said").className = "said" + (ev.level === "warn" ? " warn" : ""); }
   };

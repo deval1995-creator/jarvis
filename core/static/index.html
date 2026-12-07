@@ -787,6 +787,7 @@ function connect() {
       }
     }
     else if (ev.type === "position") renderPosition(ev);
+    else if (ev.type === "ticket") renderTicket.prices(ev.ticket);
     else if (ev.type === "window") renderWindow(ev.window);
     else if (ev.type === "window_closed") dropWindow(ev.id);
     else if (ev.type === "start") {

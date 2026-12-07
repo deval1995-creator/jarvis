@@ -75,8 +75,8 @@
     }
 
     // the open card, from the Core's live re-pricing (what Confirm would place now)
-    function track(st) {
-      const c = st.ticket && st.ticket.card;
+    function track(tk) {
+      const c = tk && tk.card;
       if (!live || !c || c.token !== live.token) return;
       live.f.bidask.textContent = `${px(c.bid)} / ${px(c.ask)}`;
       live.f.stop.textContent = px(c.stop); live.f.pt1.textContent = px(c.pt1); live.f.pt2.textContent = px(c.pt2);
@@ -85,8 +85,8 @@
       if (!live.sent) live.ok.disabled = !!c.warn;
     }
 
-    function quotes(st) {
-      const qs = (st.ticket && st.ticket.quotes) || [];
+    function quotes(tk) {
+      const qs = (tk && tk.quotes) || [];
       parts.quotes.replaceChildren(...qs.map((q) => {
         const r = el("div", "t-quote " + q.side);
         r.append(el("span", "n", q.name), el("span", "p", `${px(q.bid)} / ${px(q.ask)}`));
@@ -116,18 +116,21 @@
     }
 
     // st: the Core's position status; flat: the account is readable and holds nothing
-    return function render(st, flat) {
+    // the Core's fast "ticket" message: just the prices (call, put, open card), up to 4 a second
+    function prices(tk) { if (built) { quotes(tk); track(tk); } }
+
+    return Object.assign(function render(st, flat) {
       if (!built) build(st);
       const r = st.rules || {}, ib = st.ibkr || {};
       const up = ibkr(st);
       const busy = !flat || !up || ib.state === "entering" || ib.state === "managing";
       box.hidden = false;
-      quotes(st);
-      track(st);
+      quotes(st.ticket);
+      track(st.ticket);
       box.querySelectorAll("button, input").forEach((n) => { if (!parts.card.contains(n)) n.disabled = busy; });
       if (busy) close();
       parts.msg.textContent = r.state === "entering" && flat ? entering(r) : "";  // (old TradingView entries)
       if (busy && !parts.msg.textContent) parts.err.textContent = "";
-    };
+    }, { prices });
   };
 })();

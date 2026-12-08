@@ -66,6 +66,15 @@ def test_classic_page_carries_token(client):
     assert r.status_code == 200 and TOKEN in r.text
 
 
+def test_new_page_has_swarm_and_classic_keeps_old(client):
+    new = client.get("/").text
+    assert 'id="swarm"' in new and "/static/swarm.js" in new and "/static/hud.js" in new and TOKEN in new
+    assert 'id="transcript"' in client.get("/classic").text
+    for name in ("swarm.js", "hudlogic.js", "hud.js"):
+        r = client.get(f"/static/{name}")
+        assert r.status_code == 200 and r.headers["content-type"].startswith("text/javascript"), name
+
+
 def test_hud_css_is_served_as_css(client):
     r = client.get("/static/hud.css")
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/css")

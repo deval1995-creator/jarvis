@@ -1,0 +1,163 @@
+// Tests for core/static/hudlogic.js: the HUD's rules that need no page (layout switching, panel clamping,
+// the morning check, the systems summary, the nearest zones, which panel an event brings forward).
+//   node tests/js/hudlogic.test.mjs   (exits non-zero on any failure)
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const ctx = {};
+vm.runInNewContext(readFileSync(new URL('../../core/static/hudlogic.js', import.meta.url), 'utf8'), ctx);
+const L = ctx.JarvisLogic;
+assert.ok(L, 'hudlogic.js must set globalThis.JarvisLogic');
+
+let n = 0;
+const test = (name, fn) => { fn(); n++; };
+const D = '2026-12-08', at = (hm, date = D) => ({ date, hm });
+const plain = (x) => JSON.parse(JSON.stringify(x));  // objects made in the vm context compare structurally
+
+// ---------- etNow ----------
+test('etNow gives the New York date and time', () => {
+  assert.deepEqual(plain(L.etNow(new Date('2026-12-08T14:20:00Z'))), { date: '2026-12-08', hm: '09:20' });
+  assert.deepEqual(plain(L.etNow(new Date('2026-12-09T03:30:00Z'))), { date: '2026-12-08', hm: '22:30' });
+});
+
+// ---------- layoutFor ----------
+test('market layout starts at 09:20 on a market day', () => {
+  assert.equal(L.layoutFor(at('09:19'), true, false, null), 'day');
+  assert.equal(L.layoutFor(at('09:20'), true, false, null), 'market');
+});
+test('back to day at 10:45 when flat, but not while holding', () => {
+  assert.equal(L.layoutFor(at('10:44'), true, false, null), 'market');
+  assert.equal(L.layoutFor(at('10:45'), true, false, null), 'day');
+  assert.equal(L.layoutFor(at('11:30'), true, true, null), 'market');
+});
+test('never automatic on a non-market day', () => {
+  assert.equal(L.layoutFor(at('09:30'), false, false, null), 'day');
+});
+test('a manual choice holds until the next switch time, even while holding', () => {
+  const o = { layout: 'day', date: D, hm: '09:22' };
+  assert.equal(L.layoutFor(at('09:40'), true, true, o), 'day');
+  assert.equal(L.layoutFor(at('10:46'), true, false, o), 'day');
+  assert.equal(L.layoutFor(at('10:46'), true, true, o), 'market');  // expired at 10:45
+});
+test('a manual choice made before 09:20 ends at 09:20', () => {
+  const o = { layout: 'market', date: D, hm: '08:00' };
+  assert.equal(L.layoutFor(at('09:00'), true, false, o), 'market');
+  assert.equal(L.layoutFor(at('09:20'), true, false, { layout: 'day', date: D, hm: '08:00' }), 'market');
+});
+test('a manual choice made at 09:21 survives the 09:20 boundary already passed', () => {
+  assert.equal(L.layoutFor(at('09:30'), true, false, { layout: 'day', date: D, hm: '09:21' }), 'day');
+});
+test("yesterday's manual choice is ignored", () => {
+  assert.equal(L.layoutFor(at('09:30'), true, false, { layout: 'day', date: '2026-12-07', hm: '11:00' }), 'market');
+});
+
+// ---------- clampPos ----------
+test('panels are kept in view', () => {
+  assert.deepEqual(plain(L.clampPos({ x: 1500, y: 900 }, { w: 300, h: 200 }, { W: 1280, H: 720 })), { x: 980, y: 680 });
+  assert.deepEqual(plain(L.clampPos({ x: -20, y: 0 }, { w: 300, h: 200 }, { W: 1280, H: 720 })), { x: 0, y: 56 });
+  assert.equal(L.clampPos({ x: 50, y: 100 }, { w: 2000, h: 200 }, { W: 1280, H: 720 }).x, 0);
+});
+
+// ---------- isHidden ----------
+test('a closed panel stays closed for the rest of the day only', () => {
+  assert.equal(L.isHidden({ today: D }, 'today', D), true);
+  assert.equal(L.isHidden({ today: '2026-12-07' }, 'today', D), false);
+  assert.equal(L.isHidden({}, 'today', D), false);
+});
+
+// ---------- morningCheck ----------
+const routine = (name, title, atHm, last = null, running = false) => ({ name, title, at: atHm, running, last });
+const done = (fin) => ({ run_date: D, status: 'done', finished_at: `${D}T${fin}:05`, summary: '', error: null });
+const up = { ibkr: { link: { state: 'up', account_ok: true, why: '' } }, rules: { state: 'off' } };
+const routines = (news, zones) => [routine('premarket_news', 'Red-folder news brief', '08:00', ...news),
+  routine('premarket_zones', 'QQQ zones in TradingView', '09:27', ...zones)];
+
+test('all good at 09:28', () => {
+  const c = L.morningCheck(routines([done('08:00')], [done('09:27')]), up, at('09:28'));
+  assert.deepEqual(plain(c.map((x) => x.key)), ['news', 'zones', 'tws', 'rules']);
+  assert.deepEqual(plain(c.map((x) => x.mark)), ['ok', 'ok', 'ok', 'wait']);
+  assert.equal(c[0].label, 'Red-folder news brief');
+  assert.equal(c[1].detail, '09:27');
+  assert.equal(c[3].detail, 'arms with a position');
+});
+test("a routine that didn't run is a failure once its time has passed", () => {
+  const c = L.morningCheck(routines([done('08:00')], [null]), up, at('09:28'));
+  assert.equal(c[1].mark, 'bad'); assert.equal(c[1].detail, "didn't run");
+  const early = L.morningCheck(routines([done('08:00')], [null]), up, at('09:00'));
+  assert.equal(early[1].mark, 'wait'); assert.equal(early[1].detail, '09:27');
+});
+test("yesterday's run doesn't count for today", () => {
+  const c = L.morningCheck(routines([{ ...done('08:00'), run_date: '2026-12-07' }], [null]), up, at('09:28'));
+  assert.equal(c[0].mark, 'bad');
+});
+test('failed, missed and running routines', () => {
+  const failed = { run_date: D, status: 'failed', finished_at: `${D}T08:00:09`, error: 'feed down' };
+  const missed = { run_date: D, status: 'missed', finished_at: null, error: null };
+  let c = L.morningCheck(routines([failed], [missed]), up, at('09:28'));
+  assert.equal(c[0].mark, 'bad'); assert.equal(c[0].detail, 'feed down');
+  assert.equal(c[1].mark, 'bad'); assert.equal(c[1].detail, 'missed');
+  c = L.morningCheck(routines([done('08:00')], [null, true]), up, at('09:27'));
+  assert.equal(c[1].mark, 'run');
+});
+test('TWS down shows why', () => {
+  const down = { ibkr: { link: { state: 'down', account_ok: false, why: 'refused' } }, rules: { state: 'off' } };
+  const c = L.morningCheck(routines([done('08:00')], [done('09:27')]), down, at('09:28'));
+  assert.equal(c[2].mark, 'bad'); assert.equal(c[2].detail, 'refused');
+  const none = L.morningCheck(routines([done('08:00')], [done('09:27')]), {}, at('09:28'));
+  assert.equal(none[2].mark, 'bad'); assert.equal(none[2].detail, 'not connected');
+});
+test('trade rules armed and offered', () => {
+  const r = (state) => L.morningCheck(routines([done('08:00')], [done('09:27')]), { ...up, rules: { state } }, at('09:40'))[3];
+  assert.equal(r('armed').mark, 'ok'); assert.equal(r('armed').detail, 'armed');
+  assert.equal(r('offered').mark, 'wait'); assert.equal(r('offered').detail, 'offered: arm it');
+});
+test('missing routines still give four items', () => {
+  const c = L.morningCheck([], up, at('09:28'));
+  assert.equal(c.length, 4);
+  assert.equal(c[0].mark, 'bad');
+});
+
+// ---------- systemsSummary ----------
+const conns = (over = {}) => ({ 'claude.ai Gmail': 'connected', 'claude.ai Google Calendar': 'connected',
+  'claude.ai Interactive Brokers (IBKR)': 'connected', ...over });
+test('all systems online', () => {
+  const s = L.systemsSummary({ busy: false, untrusted: false, connectors: conns() }, true, 12, 'ptt');
+  assert.equal(s.ok, true); assert.equal(s.problems.length, 0);
+  assert.deepEqual(plain(s.rows.map((r) => r[0])), ['CORE', 'CLAUDE', 'GMAIL', 'CALENDAR', 'IBKR', 'MEMORY', 'VOICE', 'CONVERSATION']);
+});
+test('problems are listed; Claude working and mic off are not problems', () => {
+  const s = L.systemsSummary({ busy: true, untrusted: false, connectors: conns({ 'claude.ai Gmail': 'failed' }) }, true, 3, 'off');
+  assert.equal(s.ok, false);
+  assert.deepEqual([...s.problems], ['GMAIL: FAILED']);
+});
+test('core down and outside content are problems', () => {
+  const s = L.systemsSummary(null, false, 0, 'ptt');
+  assert.ok(s.problems.includes('CORE: OFFLINE'));
+  const u = L.systemsSummary({ busy: false, untrusted: true, connectors: conns() }, true, 0, 'ptt');
+  assert.ok(u.problems.includes('CONVERSATION: READ OUTSIDE MAIL'));
+});
+
+// ---------- nearestZones ----------
+test('nearest resistance above and support below', () => {
+  const z = L.nearestZones({ resistance: [{ lo: 652.1, hi: 652.6 }, { lo: 650.37, hi: 650.9 }],
+    support: [{ lo: 643.5, hi: 644.0 }, { lo: 645.8, hi: 646.16 }] });
+  assert.equal(z.above.lo, 650.37); assert.equal(z.below.hi, 646.16);
+  assert.deepEqual(plain(L.nearestZones({})), { above: null, below: null });
+  assert.deepEqual(plain(L.nearestZones(null)), { above: null, below: null });
+});
+
+// ---------- forwardFor ----------
+test('which panel an event brings forward', () => {
+  assert.equal(L.forwardFor({ type: 'routine', status: 'failed' }), 'routines');
+  assert.equal(L.forwardFor({ type: 'routine', status: 'missed' }), 'routines');
+  assert.equal(L.forwardFor({ type: 'routine', status: 'done' }), null);
+  assert.equal(L.forwardFor({ type: 'position', status: 'ok', positions: [{}], ibkr: { link: { state: 'up' } } }), 'position');
+  assert.equal(L.forwardFor({ type: 'position', status: 'ok', positions: [], ibkr: { link: { state: 'down' } } }), 'position');
+  assert.equal(L.forwardFor({ type: 'position', status: 'ok', positions: [], ibkr: { link: { state: 'up' } } }), null);
+  assert.equal(L.forwardFor({ type: 'memory_proposal' }), 'inbox');
+  assert.equal(L.forwardFor({ type: 'delta' }), null);
+});
+
+console.log(`hudlogic: ${n} tests passed`);

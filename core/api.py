@@ -371,13 +371,60 @@ def create_app(
     async def ticket_page() -> str:  # the small always-on-top ticket window (scripts/open_ticket.py)
         return page("ticket.html")
 
-    SCRIPTS = {"voice.js", "orb.js", "graph.js", "chart.js", "diagram.js", "ticket.js"}
+    @app.get("/classic", response_class=HTMLResponse)
+    async def classic_page() -> str:  # the previous HUD, kept as a fallback while the new one beds in
+        return page("classic.html")
+
+    SCRIPTS = {"voice.js", "orb.js", "graph.js", "chart.js", "diagram.js", "ticket.js",
+               "swarm.js", "hudlogic.js", "panels.js", "drawer.js", "hud.js", "hud.css"}
 
     @app.get("/static/{name}")
     async def script(name: str) -> Response:
         if name not in SCRIPTS:
             raise HTTPException(status_code=404)
-        return Response((STATIC_DIR / name).read_text(encoding="utf-8"), media_type="text/javascript")
+        kind = "text/css" if name.endswith(".css") else "text/javascript"
+        return Response((STATIC_DIR / name).read_text(encoding="utf-8"), media_type=kind)
+
+    # The HUD's Today panel: weather, today's red-folder events, the market close. Read-only, and never the
+    # calendar or mail (those stay Claude tools, which mark the conversation as having read outside content).
+    @app.get("/api/today", dependencies=[Depends(require_token)])
+    async def get_today() -> dict:
+        from datetime import datetime
+
+        from core import news, scheduler, weather
+        now = datetime.now(scheduler.ET)
+        out = {"date": now.date().isoformat(), "market_day": scheduler.is_market_day(now.date()),
+               "market_close": scheduler.market_close(now.date()), "weather": None, "weather_error": None,
+               "events": [], "next_event": None, "news_error": None}
+        try:
+            w = await weather.get_weather()
+            out["weather"] = {"now": w["now"], "today": (w.get("days") or [None])[0]}
+        except Exception as e:  # a panel shows the reason; the endpoint never fails for it
+            out["weather_error"] = str(e) or type(e).__name__
+        try:
+            out["events"] = (await news.today())["events"]
+            upcoming = [e for e in out["events"] if not e.get("holiday") and datetime.fromisoformat(e["at"]) > now]
+            if not upcoming:  # nothing left today: the first one later this week
+                feed, _ = await asyncio.to_thread(news.week_feed)
+                later = []
+                for e in feed or []:
+                    try:
+                        at = datetime.fromisoformat(e["date"]).astimezone(scheduler.ET)
+                    except (KeyError, ValueError):
+                        continue
+                    if at > now and e.get("country") == "USD" and e.get("impact") == "High":
+                        later.append({"at": at.isoformat(), "hm": at.strftime("%H:%M"), "day": at.strftime("%a"),
+                                      "title": e.get("title"), "holiday": False})
+                upcoming = sorted(later, key=lambda x: x["at"])
+            out["next_event"] = upcoming[0] if upcoming else None
+        except Exception as e:
+            out["news_error"] = str(e) or type(e).__name__
+        return out
+
+    @app.get("/api/zones", dependencies=[Depends(require_token)])
+    async def get_zones() -> dict:  # the zones the 09:27 routine drew (core/tradingview.py), or {}
+        from core import tradingview
+        return tradingview.last_zones() or {}
 
     @app.post("/api/message", dependencies=[Depends(require_token)])
     async def process_message(body: MessageIn) -> dict:

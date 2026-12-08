@@ -25,13 +25,7 @@
   .ticket .t-row { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
   .ticket .t-row > span { color: var(--dim); letter-spacing: .1em; font-size: 10px; text-transform: uppercase; }
   .ticket button.sel { background: var(--c); color: var(--bg); }
-  .ticket .t-row > span:first-child { display: none; }  /* "Entry": the window's title says it */
   .ticket button { padding: 4px 8px; }
-  .ticket input { width: 48px; font: inherit; font-size: 11px; padding: 2px 4px; background: transparent; color: #e6f6ff; border: 1px solid var(--line-hi); }
-  .ticket .t-quotes { margin-bottom: 5px; }
-  .ticket .t-quote { display: flex; justify-content: space-between; gap: 8px; }
-  .ticket .t-quote .p { color: #e6f6ff; }
-  .ticket .t-quote.call .n { color: #3ddc97; } .ticket .t-quote.put .n { color: #ff6b6b; } .ticket .t-quote.test .n { color: var(--warn); }
   .ticket .t-card { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--line-hi); }
   .ticket .t-title { font-weight: 600; color: #e6f6ff; margin-bottom: 3px; }
   .ticket .t-err { margin-top: 4px; color: var(--warn); }
@@ -46,6 +40,56 @@
   .pos-grid .v { color: #e6f6ff; } .pos-grid .d { display: none; }
   .said { margin-top: auto; color: var(--dim); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .said.warn { color: var(--warn); }
+/* tiles: the contract each side would buy; fixed height so nothing moves when prices change */
+.ticket .t-tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+.ticket button.t-tile { display: grid; grid-template-rows: auto auto auto auto; gap: 2px; text-align: left; height: 84px;
+  padding: 8px 10px; border-radius: 12px; letter-spacing: normal; font-weight: 400; color: #e6f6ff;
+  background: rgba(0, 0, 0, .22); border: 1px solid rgba(150, 205, 255, .18); border-left: 3px solid; overflow: hidden; }
+.ticket button.t-tile.call { border-left-color: #3ddc97; } .ticket button.t-tile.put { border-left-color: #ff6b6b; }
+.ticket button.t-tile:not(:disabled):hover.call { background: rgba(61, 220, 151, .10); border-color: rgba(61, 220, 151, .55); border-left-color: #3ddc97; }
+.ticket button.t-tile:not(:disabled):hover.put { background: rgba(255, 107, 107, .10); border-color: rgba(255, 107, 107, .55); border-left-color: #ff6b6b; }
+.ticket .t-tile .t-side { font-size: 10px; font-weight: 700; letter-spacing: .2em; }
+.ticket .t-tile.call .t-side { color: #3ddc97; } .ticket .t-tile.put .t-side { color: #ff6b6b; }
+.ticket .t-tile .t-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ticket .t-tile .t-ba { font: 600 15px var(--mono, Consolas, monospace); }
+.ticket .t-tile .t-sp { font: 10.5px var(--mono, Consolas, monospace); color: #7f9bb2; }
+.ticket [hidden] { display: none !important; }
+.ticket button.t-tile { text-transform: none; }
+.ticket button.t-tile.unpriced .t-name { white-space: normal; } .ticket .t-tile.unpriced .t-ba, .ticket .t-tile.unpriced .t-sp { display: none; }
+/* stop choices */
+.ticket .t-stops { gap: 6px; }
+.ticket .t-stops button.t-stop { padding: 5px 8px; letter-spacing: .04em; font-family: var(--mono, Consolas, monospace); }
+.ticket .t-stops .t-qty { margin-left: auto; }
+/* the Core's reason the ticket is off */
+.ticket .t-why { color: #ffb547; font-size: 12.5px; padding: 6px 2px 2px; }
+.ticket.off .t-tile { filter: grayscale(.7); }
+/* the preview card */
+.ticket .t-card.call { border-color: rgba(61, 220, 151, .45); } .ticket .t-card.put { border-color: rgba(255, 107, 107, .45); }
+.ticket .t-chead { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.ticket .t-left { font: 600 12px var(--mono, Consolas, monospace); color: #7f9bb2; }
+.ticket .t-card.late .t-left { color: #ffb547; }
+.ticket .t-clock { height: 3px; border-radius: 2px; background: rgba(150, 205, 255, .12); margin: 4px 0 10px; overflow: hidden; }
+.ticket .t-drain { height: 100%; background: #5cc8ff; transform-origin: left; }
+.ticket .t-card.late .t-drain { background: #ffb547; }
+.ticket .t-bar { position: relative; height: 62px; margin: 0 22px 2px 14px; }
+.ticket .t-track { position: absolute; left: 0; right: 0; top: 22px; height: 4px; border-radius: 2px; background: rgba(150, 205, 255, .15); }
+.ticket .t-loss { position: absolute; top: 0; bottom: 0; background: rgba(255, 107, 107, .55); border-radius: 2px 0 0 2px; }
+.ticket .t-fill { position: absolute; top: 0; bottom: 0; background: rgba(61, 220, 151, .55); border-radius: 0 2px 2px 0; }
+.ticket .t-mark { position: absolute; top: -18px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center;
+  font: 10.5px var(--mono, Consolas, monospace); white-space: nowrap; }
+.ticket .t-mark i { order: 2; width: 2px; height: 12px; background: #e6f6ff; margin: 1px 0; }
+.ticket .t-mark .t-lbl { order: 1; font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase; color: #7f9bb2; }
+.ticket .t-mark .t-px { order: 3; color: #e6f6ff; }
+.ticket .t-mark .t-usd { order: 4; font-weight: 600; }
+.ticket .t-mark.bad .t-usd { color: #ff6b6b; } .ticket .t-mark.good .t-usd { color: #3ddc97; }
+.ticket .t-mark.m-entry i { background: #5cc8ff; height: 16px; margin-top: -1px; }
+.ticket .t-bar-none { color: #7f9bb2; }
+.ticket .t-cba { font: 11px var(--mono, Consolas, monospace); color: #7f9bb2; margin-top: 4px; }
+.ticket .t-btns { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+.ticket button.t-confirm { flex: 1; padding: 11px 14px; font-size: 12.5px; letter-spacing: .16em; color: #01060c; border: 0; }
+.ticket button.t-confirm.call { background: #3ddc97; } .ticket button.t-confirm.put { background: #ff6b6b; }
+.ticket button.t-confirm:disabled { background: rgba(150, 205, 255, .18); color: #7f9bb2; opacity: 1; }
+.ticket button.t-cancel { padding: 8px 10px; background: transparent; border-color: transparent; color: #7f9bb2; letter-spacing: .1em; }
 </style>
 </head>
 <body>

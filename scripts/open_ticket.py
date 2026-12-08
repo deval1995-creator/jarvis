@@ -16,7 +16,7 @@ from pathlib import Path
 
 URL = "http://127.0.0.1:8765/ticket"
 TITLE = "Jarvis Ticket"  # the page's <title>; the browser uses it as the window title
-SIZE = (340, 380)  # logical pixels; scaled by the screen's DPI
+SIZE = (340, 460)  # logical pixels; scaled by the screen's DPI
 MARGIN = 12
 BROWSERS = [r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",

@@ -1,0 +1,170 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>J.A.R.V.I.S — concept C</title>
+<style>
+  :root { --bg1: #06182a; --bg2: #01060c; --text: #e4f2ff; --dim: #6f8fa8; --accent: #5cc8ff; --good: #3ddc97; --bad: #ff6b6b; --warn: #ffb547;
+          --glass: rgba(140, 200, 255, .055); --edge: rgba(150, 205, 255, .14); --sans: "Segoe UI Variable Text", "Segoe UI", Inter, system-ui, sans-serif; --mono: "Cascadia Mono", ui-monospace, Consolas, monospace; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { background: radial-gradient(ellipse 75% 75% at 50% 42%, var(--bg1) 0%, var(--bg2) 78%); color: var(--text); font: 14px var(--sans); user-select: none; }
+  #swarm { position: absolute; left: 50%; top: 44%; width: min(118vh, 92vw); aspect-ratio: 1; transform: translate(-50%, -50%); transition: top .9s cubic-bezier(.2,.8,.2,1), width .9s cubic-bezier(.2,.8,.2,1); }
+  body.market #swarm { top: 40%; width: min(96vh, 76vw); }
+
+  /* top bar */
+  #top { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: flex-start; justify-content: space-between; padding: 26px 34px; z-index: 5; }
+  .mark { font: 300 15px var(--sans); letter-spacing: .55em; color: var(--text); }
+  .mark small { display: block; margin-top: 6px; font-size: 10px; letter-spacing: .32em; color: var(--dim); }
+  .pill { display: inline-flex; gap: 8px; align-items: center; padding: 7px 14px; border-radius: 999px; background: var(--glass); border: 1px solid var(--edge); font-size: 11px; letter-spacing: .28em; color: var(--accent); backdrop-filter: blur(14px); }
+  .pill i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor; }
+  .clock { text-align: right; } .clock b { display: block; font: 200 34px var(--sans); letter-spacing: .06em; } .clock span { font-size: 11px; letter-spacing: .25em; color: var(--dim); }
+
+  /* glass widgets */
+  .w { position: absolute; z-index: 4; padding: 16px 18px; border-radius: 16px; background: linear-gradient(160deg, rgba(160,215,255,.09), rgba(120,180,255,.03)); border: 1px solid var(--edge);
+       box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 20px 50px rgba(0,0,0,.35); backdrop-filter: blur(18px) saturate(1.2); cursor: grab;
+       transition: opacity .6s, transform .6s cubic-bezier(.2,.8,.2,1); }
+  .w.off { opacity: 0; transform: translateY(14px) scale(.97); pointer-events: none; }
+  .w h4 { margin: 0 0 10px; font: 600 10px var(--sans); letter-spacing: .26em; color: var(--dim); display: flex; justify-content: space-between; }
+  .w h4 .x { cursor: pointer; opacity: .5; letter-spacing: 0; } .w h4 .x:hover { opacity: 1; }
+  .row { display: flex; justify-content: space-between; gap: 14px; padding: 4px 0; }
+  .num { font-family: var(--mono); } .dim { color: var(--dim); } .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  .big { font: 300 30px var(--sans); letter-spacing: .01em; }
+  .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 8px; vertical-align: 2px; }
+  .chk { display: grid; grid-template-columns: 18px 1fr auto; gap: 4px 6px; align-items: baseline; }
+  .btn { font: 600 11px var(--sans); letter-spacing: .14em; padding: 9px 0; border-radius: 10px; text-align: center; cursor: pointer; flex: 1; }
+  .btn.call { color: var(--good); background: rgba(61,220,151,.08); border: 1px solid rgba(61,220,151,.35); }
+  .btn.put { color: var(--bad); background: rgba(255,107,107,.08); border: 1px solid rgba(255,107,107,.35); }
+  .prog { position: relative; height: 6px; border-radius: 3px; background: linear-gradient(90deg, rgba(255,107,107,.45), rgba(150,205,255,.15) 38%, rgba(61,220,151,.45)); margin: 14px 0 6px; }
+  .prog b { position: absolute; top: -4px; width: 2px; height: 14px; background: #fff; box-shadow: 0 0 8px #fff; border-radius: 1px; }
+  .prog i { position: absolute; top: 10px; font: 10px var(--mono); color: var(--dim); transform: translateX(-50%); font-style: normal; }
+
+  /* subtitles + input */
+  #subs { position: absolute; left: 50%; bottom: 128px; transform: translateX(-50%); width: min(760px, 56vw); text-align: center; z-index: 4; transition: bottom .9s; }
+  #subs .you { color: var(--dim); font-size: 14px; margin-bottom: 8px; }
+  #subs .reply { font: 300 22px/1.45 var(--sans); text-shadow: 0 2px 20px rgba(0,0,0,.6); }
+  #input { position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%); width: min(720px, 52vw); display: flex; gap: 10px; align-items: center; padding: 8px 8px 8px 22px; border-radius: 999px;
+           background: rgba(140,200,255,.06); border: 1px solid var(--edge); backdrop-filter: blur(18px); z-index: 5; }
+  #input > span:first-child { flex: 1; color: var(--dim); }
+  #input .mic { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: rgba(92,200,255,.12); border: 1px solid rgba(92,200,255,.4); color: var(--accent); font-size: 16px; }
+  #input .k { font: 11px var(--mono); color: var(--dim); border: 1px solid var(--edge); padding: 2px 7px; border-radius: 6px; }
+
+  /* preview controls */
+  #pv { position: absolute; left: 50%; top: 22px; transform: translateX(-50%); z-index: 6; display: flex; gap: 6px; font: 10px var(--mono); }
+  #pv button { font: inherit; letter-spacing: .14em; color: var(--dim); background: rgba(0,0,0,.35); border: 1px solid var(--edge); border-radius: 999px; padding: 5px 11px; cursor: pointer; }
+  #pv button.on { color: var(--text); border-color: var(--accent); }
+  #pv .sep { width: 10px; }
+  #note { position: absolute; right: 34px; bottom: 14px; font-size: 10px; color: #3c5468; letter-spacing: .1em; }
+</style></head>
+<body>
+<canvas id="swarm"></canvas>
+
+<div id="top">
+  <div class="mark">J.A.R.V.I.S<small id="modeName">PERSONAL ASSISTANT</small></div>
+  <div style="margin-top:46px"><span class="pill" id="statePill"><i></i><span id="stateTxt">IDLE</span></span></div>
+  <div class="clock"><b id="clock">14:32</b><span id="date">MONDAY · 7 DECEMBER</span></div>
+</div>
+
+<div id="pv">
+  <button data-m="day" class="on">DAY</button><button data-m="market">09:27 MARKET</button><span class="sep"></span>
+  <button data-s="auto">AUTO</button><button data-s="idle" class="on">IDLE</button><button data-s="listening">LISTENING</button><button data-s="thinking">THINKING</button><button data-s="speaking">SPEAKING</button><button data-s="off">OFF</button>
+</div>
+
+<!-- DAY widgets -->
+<div class="w day" style="left:34px;top:150px;width:250px">
+  <h4>TODAY <span class="x">✕</span></h4>
+  <div class="row" style="align-items:baseline"><span class="big num">4°</span><span class="dim">Cloudy · high 7° · rain after 16:00</span></div>
+  <div class="row"><span><span class="dot" style="background:var(--warn)"></span>Red folder · CPI</span><span class="num dim">08:30 ✓</span></div>
+  <div class="row"><span><span class="dot" style="background:#7a8ea0"></span>Market closes</span><span class="num dim">16:00</span></div>
+</div>
+<div class="w day" style="left:34px;top:330px;width:250px">
+  <h4>ROUTINES <span class="x">✕</span></h4>
+  <div class="chk"><span class="good">✓</span><span>Red-folder news brief</span><span class="num dim">08:00</span><span class="good">✓</span><span>QQQ zones in TradingView</span><span class="num dim">09:27</span></div>
+  <div class="row dim" style="font-size:12px;margin-top:8px"><span>Next run</span><span class="num">tomorrow 08:00</span></div>
+</div>
+<div class="w day" style="right:34px;top:150px;width:250px">
+  <h4>SYSTEMS <span class="x">✕</span></h4>
+  <div class="row"><span><span class="dot" style="background:var(--good);box-shadow:0 0 8px var(--good)"></span>All systems online</span></div>
+  <div class="row dim" style="font-size:12px"><span>Claude · Voice · Memory · Gmail · Calendar · IBKR</span></div>
+  <div class="row dim" style="font-size:12px"><span>Last reply</span><span class="num">1.4 s</span></div>
+</div>
+<div class="w day" style="right:34px;top:330px;width:250px">
+  <h4>MARKETS <span class="x">✕</span></h4>
+  <div class="row"><span>QQQ</span><span class="num">647.62 <span class="good">+0.41%</span></span></div>
+  <div class="row"><span>Next red folder</span><span class="num dim">FOMC · Tue 14:00</span></div>
+</div>
+
+<!-- MARKET widgets -->
+<div class="w mkt off" style="left:34px;top:150px;width:300px">
+  <h4>POSITION · QQQ 0DTE <span class="good" style="letter-spacing:.2em">● LIVE</span></h4>
+  <div class="row" style="align-items:baseline"><span class="big num">2 × 659P</span><span class="big good num">+$84</span></div>
+  <div class="row dim"><span>Entry 3.16 · bid 3.58</span><span class="num good">+13.3%</span></div>
+  <div class="prog"><b style="left:58%"></b><i style="left:0%">2.69</i><i style="left:38%">3.16</i><i style="left:72%">3.80</i><i style="left:100%">4.43</i></div>
+  <div class="row dim" style="margin-top:14px;font-size:12px"><span>Stop · A · B</span><span class="good">Rules armed</span></div>
+</div>
+<div class="w mkt off" style="left:34px;top:400px;width:300px">
+  <h4>TICKET <span class="dim">IBKR · LIVE QUOTES</span></h4>
+  <div class="row num"><span class="good">CALL 660</span><span>2.94 × 2.97</span></div>
+  <div class="row num"><span class="bad">PUT 659</span><span>3.12 × 3.16</span></div>
+  <div style="display:flex;gap:10px;margin-top:12px"><div class="btn call">BUY CALL</div><div class="btn put">BUY PUT</div></div>
+  <div class="row dim" style="margin-top:10px;font-size:12px"><span>2 contracts · stop −15%</span><span>A +20% · B +40%</span></div>
+</div>
+<div class="w mkt off" style="right:34px;top:150px;width:290px">
+  <h4>MORNING CHECK <span class="num dim">09:27</span></h4>
+  <div class="chk">
+    <span class="good">✓</span><span>Red-folder news brief</span><span class="num dim">08:00</span>
+    <span class="good">✓</span><span>QQQ zones on chart</span><span class="num dim">09:27</span>
+    <span class="good">✓</span><span>TWS connected</span><span class="num dim">7496</span>
+    <span class="good">✓</span><span>Trade rules armed</span><span class="num dim">IBKR</span>
+  </div>
+</div>
+<div class="w mkt off" style="right:34px;top:370px;width:290px">
+  <h4>QQQ · ZONES</h4>
+  <svg viewBox="0 0 260 110" width="100%" style="display:block">
+    <rect x="0" y="14" width="260" height="10" fill="rgba(255,107,107,.12)"/><text x="4" y="22" fill="#a06a6a" font-size="8" font-family="monospace">R1 650.37</text>
+    <rect x="0" y="80" width="260" height="10" fill="rgba(61,220,151,.12)"/><text x="4" y="88" fill="#5fa585" font-size="8" font-family="monospace">S1 646.16</text>
+    <polyline fill="none" stroke="#9fd8ff" stroke-width="1.5" points="0,70 18,66 34,72 52,60 70,64 88,52 104,56 122,46 140,50 158,40 176,46 194,38 212,44 230,36 248,40 260,34"/>
+    <circle cx="260" cy="34" r="3" fill="#fff"/>
+  </svg>
+  <div class="row num"><span>647.62</span><span class="good">+0.41%</span></div>
+</div>
+
+<div id="subs"><div class="you" id="you">anything I should know before the close?</div><div class="reply" id="reply">Quiet afternoon, sir. Rain from four, and FOMC is tomorrow at two, so expect a lively open.</div></div>
+<div id="input"><span>Message Jarvis…</span><span class="k">Space</span><div class="mic">●</div></div>
+<div id="note">CONCEPT C · sample values, real panel types · drag the panels</div>
+
+<script src="swarm2.js"></script>
+<script>
+const THEME = { c1: [92, 200, 255], c2: [30, 70, 210], hot: [225, 248, 255], think: [185, 160, 255] };
+const $ = (id) => document.getElementById(id);
+let mode = "idle"; const bins = new Uint8Array(256), S = ["idle", "listening", "thinking", "speaking", "idle", "off"];
+let shown = "";
+const input = () => {
+  const t = performance.now() / 1000, state = mode === "auto" ? S[Math.floor(t / 4) % S.length] : mode;
+  const syl = Math.max(0, Math.sin(t * 13)) ** 2 * (0.5 + 0.5 * Math.sin(t * 2.3)), ph = Math.sin(t * 0.9) > -0.6 ? 1 : 0.1;
+  const lvl = Math.min(1, 0.15 + 0.75 * syl * ph);
+  for (let i = 0; i < 256; i++) bins[i] = 255 * lvl * Math.exp(-i / 50) * (0.5 + 0.5 * Math.sin(t * (4 + i * 0.07) + i));
+  if (state !== shown) { shown = state; $("stateTxt").textContent = state.toUpperCase();
+    $("statePill").style.color = state === "thinking" ? "#c9b8ff" : state === "off" ? "#6f8fa8" : "#5cc8ff"; }
+  return { state, mic: lvl, out: lvl, spectrum: bins };
+};
+new SwarmV2($("swarm"), input, () => THEME);
+function setMode(m) {
+  document.body.classList.toggle("market", m === "market");
+  for (const w of document.querySelectorAll(".w.day")) w.classList.toggle("off", m === "market");
+  for (const w of document.querySelectorAll(".w.mkt")) w.classList.toggle("off", m !== "market");
+  $("modeName").textContent = m === "market" ? "MARKET OPEN · QQQ 0DTE" : "PERSONAL ASSISTANT";
+  $("clock").textContent = m === "market" ? "09:27" : "14:32";
+  $("you").textContent = m === "market" ? "how's the put doing?" : "anything I should know before the close?";
+  $("reply").textContent = m === "market" ? "Up thirteen percent, sir. QQQ broke 647.40; target A is at 3.80." : "Quiet afternoon, sir. Rain from four, and FOMC is tomorrow at two, so expect a lively open.";
+  for (const b of document.querySelectorAll("#pv [data-m]")) b.classList.toggle("on", b.dataset.m === m);
+}
+for (const b of document.querySelectorAll("#pv [data-m]")) b.onclick = () => setMode(b.dataset.m);
+for (const b of document.querySelectorAll("#pv [data-s]")) b.onclick = () => { mode = b.dataset.s; for (const x of document.querySelectorAll("#pv [data-s]")) x.classList.toggle("on", x === b); };
+for (const x of document.querySelectorAll(".w .x")) x.onclick = (e) => { e.stopPropagation(); x.closest(".w").classList.add("off"); };
+// drag
+for (const w of document.querySelectorAll(".w")) w.addEventListener("pointerdown", (e) => {
+  if (e.target.classList.contains("x") || e.target.classList.contains("btn")) return;
+  const r = w.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top; w.style.cursor = "grabbing"; w.setPointerCapture(e.pointerId);
+  const mv = (ev) => { w.style.left = ev.clientX - dx + "px"; w.style.top = ev.clientY - dy + "px"; w.style.right = "auto"; };
+  w.addEventListener("pointermove", mv); w.addEventListener("pointerup", () => { w.removeEventListener("pointermove", mv); w.style.cursor = ""; }, { once: true });
+});
+const q = new URLSearchParams(location.search); if (q.get("m")) setMode(q.get("m")); if (q.get("s")) { mode = q.get("s"); for (const x of document.querySelectorAll("#pv [data-s]")) x.classList.toggle("on", x.dataset.s === mode); }
+</script>
+</body></html>

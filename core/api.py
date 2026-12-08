@@ -371,7 +371,7 @@ def create_app(
     async def ticket_page() -> str:  # the small always-on-top ticket window (scripts/open_ticket.py)
         return page("ticket.html")
 
-    SCRIPTS = {"voice.js", "orb.js", "graph.js", "chart.js", "diagram.js", "ticket.js"}
+    SCRIPTS = {"voice.js", "orb.js", "humanoid.js", "graph.js", "chart.js", "diagram.js", "ticket.js"}
 
     @app.get("/static/{name}")
     async def script(name: str) -> Response:

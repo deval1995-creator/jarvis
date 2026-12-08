@@ -360,6 +360,7 @@
 
 <script src="/static/voice.js"></script>
 <script src="/static/orb.js"></script>
+<script src="/static/humanoid.js"></script>
 <script src="/static/graph.js"></script>
 <script src="/static/diagram.js"></script>
 <script src="/static/chart.js"></script>
@@ -602,7 +603,7 @@ function drawGauge() {
 // ?demo=listening|thinking|speaking shows a state with a made-up voice (for previews).
 const DEMO = new URLSearchParams(location.search).get("demo");
 const demoBins = new Uint8Array(256);
-new JarvisOrb($("orb"), () => {
+const faceInput = () => {
   const v = window.jarvisVoice;
   if (DEMO) {
     const t = performance.now() / 1000, lvl = 0.35 + 0.3 * Math.abs(Math.sin(t * 3.1) * Math.sin(t * 1.7));
@@ -613,7 +614,19 @@ new JarvisOrb($("orb"), () => {
   let state = v.state;
   if (state === "off" && status?.busy) state = "thinking";  // typed turns animate too
   return { state, mic: lv.mic, out: lv.out, spectrum: state === "listening" ? spec.mic : spec.out };
-});
+};
+// Two faces on one canvas: the particle humanoid (default) or the reactor orb. Click to swap;
+// ?face=orb|humanoid picks one; the choice is remembered.
+const faces = { orb: new JarvisOrb($("orb"), faceInput), humanoid: new JarvisHumanoid($("orb"), faceInput) };
+let face = new URLSearchParams(location.search).get("face") || localStorage.getItem("jarvis.face") || "humanoid";
+function showFace(f) {
+  face = faces[f] ? f : "humanoid";
+  for (const [k, v] of Object.entries(faces)) v.active = k === face;
+  localStorage.setItem("jarvis.face", face);
+}
+showFace(face);
+$("orb").title = "Click to switch between the humanoid and the orb";
+$("orb").addEventListener("click", () => showFace(face === "orb" ? "humanoid" : "orb"));
 
 // ---------- clock ----------
 function tick() {

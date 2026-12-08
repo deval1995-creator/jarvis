@@ -10,7 +10,7 @@
   const dur = (sec) => { sec = Math.max(0, Math.floor(sec)); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60; return (h ? h + "h " : "") + (h || m ? m + "m " : "") + s + "s"; };
 
   // ---------- Position (read from the broker; Jarvis never trades from here) ----------
-  const pos = P.add("position", { title: "POSITION · QQQ 0DTE", layout: "market", col: "left", order: 1, width: 340, cls: "pos-panel" });
+  const pos = P.add("position", { title: "POSITION · QQQ 0DTE", label: "Position", layout: "market", col: "left", order: 1, width: 340, cls: "pos-panel" });
   const posBody = el("div");
   pos.body.append(posBody);
   // ---------- Ticket ----------
@@ -134,7 +134,7 @@
   }
 
   // ---------- QQQ · zones (drawn at 09:27) ----------
-  const zp = P.add("zones", { title: "QQQ · ZONES", layout: "market", col: "right", order: 2, width: 360 });
+  const zp = P.add("zones", { title: "QQQ · ZONES", label: "QQQ zones", layout: "market", col: "right", order: 2, width: 360 });
   function renderZones() {
     const z = H.zones, b = zp.body; b.replaceChildren();
     const day = L.etNow().date;

@@ -122,7 +122,7 @@
   }
   function setActive(id, on) { const p = panels.get(id); if (p && p.active !== on) { p.active = on; apply(); } }
   const list = () => [...panels.values()].filter((p) => p.closable && !p.floating)
-    .map((p) => ({ id: p.id, title: p.title, layout: p.layout, hidden: L.isHidden(hiddenMap(), p.id, today()) }));
+    .map((p) => ({ id: p.id, title: p.label || p.title.charAt(0) + p.title.slice(1).toLowerCase(), layout: p.layout, hidden: L.isHidden(hiddenMap(), p.id, today()) }));
   function reset() {
     for (const k of Object.keys(localStorage)) if (k.startsWith("jarvis.pos.") || k === "jarvis.hidden") localStorage.removeItem(k);
     apply(); window.Hud.emit("panels");

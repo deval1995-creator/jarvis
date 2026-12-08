@@ -25,6 +25,18 @@ def _num(x):
     return None if x is None or x != x or x >= UNSET / 2 else float(x)  # x != x: NaN
 
 
+REFUSED = {111, 1225, 10061}  # connection refused: Linux/macOS, Windows (ERROR_CONNECTION_REFUSED, WSAECONNREFUSED)
+
+
+def plain_why(e: BaseException) -> str:
+    """A failed connect, in words for the HUD and the ticket (the log keeps the raw error)."""
+    if isinstance(e, ConnectionRefusedError) or (isinstance(e, OSError) and getattr(e, "errno", None) in REFUSED):
+        return "IB Gateway isn't running"
+    if isinstance(e, (TimeoutError, asyncio.TimeoutError)):
+        return "IB Gateway didn't answer"
+    return str(e) or type(e).__name__
+
+
 class IbkrLink:
     def __init__(self, cfg: dict, on_event: Callable[[dict], None], ib_factory=None):
         self.cfg = cfg
@@ -66,8 +78,8 @@ class IbkrLink:
                 self._close()
                 raise
             except Exception as e:  # gateway closed, login elsewhere, disclaimer not accepted...
-                why = str(e) or type(e).__name__
-                log.warning("ibkr: connect failed: %s", why)
+                log.warning("ibkr: connect failed: %s", str(e) or type(e).__name__)
+                why = plain_why(e)
             self._close()
             self._set("down", False, why)
             await asyncio.sleep(self.ib_cfg["reconnect_s"])

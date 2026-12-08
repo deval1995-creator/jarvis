@@ -276,3 +276,16 @@ def test_buy_with_a_known_contract_id_skips_the_lookup():
                             "contract": {"con_id": 111, "expiry": "20261204", "right": "P", "strike": 659.0}})
     asyncio.run(go())
     assert looked == [] and fake.placed[-1][1].action == "BUY" and fake.placed[-1][0].conId == 111
+
+
+@pytest.mark.parametrize("err, said", [
+    (ConnectionRefusedError(1225, "The remote computer refused the network connection"), "IB Gateway isn't running"),
+    (OSError(10061, "No connection could be made because the target machine actively refused it"), "IB Gateway isn't running"),
+    (asyncio.TimeoutError(), "IB Gateway didn't answer"),
+    (TimeoutError(), "IB Gateway didn't answer"),
+    (RuntimeError("API connection failed: something new"), "API connection failed: something new"),
+    (RuntimeError(), "RuntimeError"),
+])
+def test_connect_failures_are_said_plainly(err, said):
+    from core.ibkr import plain_why
+    assert plain_why(err) == said

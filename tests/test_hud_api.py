@@ -77,7 +77,7 @@ def test_new_page_has_swarm_and_classic_keeps_old(client):
 
 def test_panel_scripts_are_served_and_loaded(client):
     page = client.get("/").text
-    for name in ("panels.js", "widgets.js"):
+    for name in ("panels.js", "widgets.js", "market.js", "windows.js"):
         assert f"/static/{name}" in page, name
         assert client.get(f"/static/{name}").status_code == 200, name
 

@@ -376,7 +376,7 @@ def create_app(
         return page("classic.html")
 
     SCRIPTS = {"voice.js", "orb.js", "graph.js", "chart.js", "diagram.js", "ticket.js",
-               "swarm.js", "hudlogic.js", "panels.js", "widgets.js", "drawer.js", "hud.js", "hud.css"}
+               "swarm.js", "hudlogic.js", "panels.js", "widgets.js", "market.js", "windows.js", "drawer.js", "hud.js", "hud.css"}
 
     @app.get("/static/{name}")
     async def script(name: str) -> Response:

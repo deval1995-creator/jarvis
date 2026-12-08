@@ -375,7 +375,7 @@ def create_app(
     async def classic_page() -> str:  # the previous HUD, kept as a fallback while the new one beds in
         return page("classic.html")
 
-    SCRIPTS = {"voice.js", "orb.js", "graph.js", "chart.js", "diagram.js", "ticket.js",
+    SCRIPTS = {"voice.js", "orb.js", "graph.js", "chart.js", "diagram.js", "ticket.js", "ticketlogic.js",
                "swarm.js", "hudlogic.js", "panels.js", "widgets.js", "market.js", "windows.js", "drawer.js", "hud.js", "hud.css"}
 
     @app.get("/static/{name}")

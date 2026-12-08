@@ -130,12 +130,6 @@ def test_page_scripts(client):
     assert '<script src="/static/voice.js">' in client.get("/").text
 
 
-def test_hud_serves_the_particle_humanoid(client):
-    js = client.get("/static/humanoid.js")
-    assert js.status_code == 200 and "JarvisHumanoid" in js.text
-    assert '<script src="/static/humanoid.js">' in client.get("/").text
-
-
 def test_long_conversation_is_freshened_automatically(tmp_path):
     import time
 

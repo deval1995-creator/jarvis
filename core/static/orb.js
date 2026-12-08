@@ -92,7 +92,7 @@
       for (const w of this.waves) { w.r += dt * 0.9; w.a -= dt * 1.1; }
       this.waves = this.waves.filter((w) => w.a > 0);
 
-      if (this.active !== false) this.draw();
+      this.draw();
       requestAnimationFrame((n) => this.frame(n));
     }
 

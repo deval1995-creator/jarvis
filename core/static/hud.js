@@ -342,6 +342,8 @@
 
   setInterval(loadStatus, 30000);
   renderChips();
+  const hr = new Date().getHours();
+  subtitle("", hr < 5 ? "Good evening, sir." : hr < 12 ? "Good morning, sir." : hr < 18 ? "Good afternoon, sir." : "Good evening, sir.");
   // panels.js and drawer.js load after this file and subscribe before the first message arrives
   setTimeout(connect, 0);
 })();

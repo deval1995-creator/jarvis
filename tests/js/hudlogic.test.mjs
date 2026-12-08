@@ -69,7 +69,7 @@ test('a closed panel stays closed for the rest of the day only', () => {
 
 // ---------- morningCheck ----------
 const routine = (name, title, atHm, last = null, running = false) => ({ name, title, at: atHm, running, last });
-const done = (fin) => ({ run_date: D, status: 'done', finished_at: `${D}T${fin}:05`, summary: '', error: null });
+const done = (fin) => ({ run_date: D, status: 'done', finished_at: `${D}T${fin}:05-05:00`, summary: '', error: null });
 const up = { ibkr: { link: { state: 'up', account_ok: true, why: '' } }, rules: { state: 'off' } };
 const routines = (news, zones) => [routine('premarket_news', 'Red-folder news brief', '08:00', ...news),
   routine('premarket_zones', 'QQQ zones in TradingView', '09:27', ...zones)];
@@ -100,6 +100,14 @@ test('failed, missed and running routines', () => {
   assert.equal(c[1].mark, 'bad'); assert.equal(c[1].detail, 'missed');
   c = L.morningCheck(routines([done('08:00')], [null, true]), up, at('09:27'));
   assert.equal(c[1].mark, 'run');
+});
+test('manual runs count for today, and finish times are shown in New York time', () => {
+  const manual = { run_date: `${D} manual 09:33:16`, status: 'done', finished_at: `${D}T14:33:16.218+00:00`, error: null };
+  const c = L.morningCheck(routines([manual], [manual]), up, at('09:40'));
+  assert.equal(c[0].mark, 'ok'); assert.equal(c[0].detail, '09:33');
+  assert.equal(L.ranToday(manual, D), true);
+  assert.equal(L.ranToday({ ...manual, run_date: '2026-12-07' }, D), false);
+  assert.equal(L.ranToday(null, D), false);
 });
 test('TWS down shows why', () => {
   const down = { ibkr: { link: { state: 'down', account_ok: false, why: 'refused' } }, rules: { state: 'off' } };

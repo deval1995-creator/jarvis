@@ -30,12 +30,15 @@
 
   const isHidden = (hidden, id, today) => !!hidden && hidden[id] === today;
 
-  const hmOf = (iso) => (iso && iso.length >= 16 ? iso.slice(11, 16) : "");
+  // finished_at is a UTC timestamp; show it as New York time
+  const hmOf = (iso) => { const d = iso ? new Date(iso) : null; return d && !isNaN(d) ? etNow(d).hm : ""; };
+  // run_date is "YYYY-MM-DD", or "YYYY-MM-DD manual HH:MM:SS" for a Run-now
+  const ranToday = (last, date) => !!last && String(last.run_date || "").slice(0, 10) === date;
 
   function routineItem(key, name, fallbackTitle, routines, now) {
     const r = (routines || []).find((x) => x.name === name);
     if (!r) return { key, label: fallbackTitle, mark: "bad", detail: "not set up" };
-    const label = r.title || fallbackTitle, last = r.last && r.last.run_date === now.date ? r.last : null;
+    const label = r.title || fallbackTitle, last = ranToday(r.last, now.date) ? r.last : null;
     if (r.running) return { key, label, mark: "run", detail: "running" };
     if (last && last.status === "done") return { key, label, mark: "ok", detail: hmOf(last.finished_at) || r.at };
     if (last && last.status === "failed") return { key, label, mark: "bad", detail: last.error || "failed" };
@@ -100,5 +103,5 @@
     return null;
   }
 
-  globalThis.JarvisLogic = { etNow, layoutFor, clampPos, isHidden, morningCheck, systemsSummary, nearestZones, forwardFor };
+  globalThis.JarvisLogic = { etNow, layoutFor, clampPos, isHidden, ranToday, hmOf, morningCheck, systemsSummary, nearestZones, forwardFor };
 })();

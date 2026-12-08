@@ -75,6 +75,13 @@ def test_new_page_has_swarm_and_classic_keeps_old(client):
         assert r.status_code == 200 and r.headers["content-type"].startswith("text/javascript"), name
 
 
+def test_panel_scripts_are_served_and_loaded(client):
+    page = client.get("/").text
+    for name in ("panels.js", "widgets.js"):
+        assert f"/static/{name}" in page, name
+        assert client.get(f"/static/{name}").status_code == 200, name
+
+
 def test_hud_css_is_served_as_css(client):
     r = client.get("/static/hud.css")
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/css")

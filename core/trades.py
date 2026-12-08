@@ -311,6 +311,7 @@ class TradeWatcher:
         self._chain_centre: tuple | None = None
         self._chain_bc = 0.0  # last broadcast caused by a chain quote (they're frequent)
         self._ticket_bc = (0.0, "")  # (when, what) the ticket's prices were last pushed
+        self._blocked_sent: object = object()  # the ticket's reason as last sent (nothing sent yet)
 
     def status(self, now: float | None = None) -> dict:
         now = time.time() if now is None else now
@@ -410,8 +411,11 @@ class TradeWatcher:
                 log.exception("ibkr: couldn't stream the option's quote")
         for e in events:
             await self._say(e)
-        if self.broadcast and (events or json.dumps(self._public(), sort_keys=True, default=str) != before):
-            await self.broadcast({"type": "position", **self.status()})
+        # the ticket's reason can change with time alone (09:30, the exit time, a reading going stale): send it
+        blocked = self.desk.blocked(self.snap, now, pending=self.ibkr.trade, ibkr=self.ibkr_view())
+        moved, self._blocked_sent = blocked != self._blocked_sent, blocked
+        if self.broadcast and (events or moved or json.dumps(self._public(), sort_keys=True, default=str) != before):
+            await self.broadcast({"type": "position", **self.status(now)})
 
     async def _ibkr_send(self, acts: list[dict]) -> None:
         for a in acts:

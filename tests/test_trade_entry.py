@@ -631,3 +631,20 @@ def test_blocked_matches_what_preview_refuses():
         why = d.blocked(s, now)
         assert why and d.preview("call", 2, 15, s, now)["error"] == why
     assert d.blocked(snap(), NOW) is None
+
+
+def test_the_tick_broadcasts_when_the_reason_changes_with_time():
+    w, _ = watcher()
+    out = []
+
+    async def bc(m):
+        out.append(m)
+
+    asyncio.run(w.handle(snap(now=at(9, 29, 50))))
+    w.broadcast = bc
+    asyncio.run(w.ibkr_step(None, now=at(9, 29, 55)))
+    asyncio.run(w.ibkr_step(None, now=at(9, 29, 56)))  # nothing changed: nothing sent
+    n = len(out)
+    asyncio.run(w.ibkr_step(None, now=at(9, 30, 1)))   # the open: the ticket comes on by itself
+    assert len(out) == n + 1 and out[-1]["type"] == "position" and out[-1]["ticket"]["blocked"] is None
+    assert any("isn't open yet" in (m.get("ticket") or {}).get("blocked") or "" for m in out[:n])

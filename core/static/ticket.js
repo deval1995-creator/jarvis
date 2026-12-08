@@ -22,23 +22,26 @@
 
   // api: (path, opts) => Promise<json>, with the token. box: the element the ticket lives in.
   window.JarvisTicket = function (api, box) {
-    let side = "call", timer = null, tickT = null, built = false, live = null;  // live: the open card, re-priced each second
+    let timer = null, tickT = null, built = false, live = null;  // live: the open card, re-priced each second
+    let seq = 0;  // previews in flight: only the newest may open a card, and never while the ticket is off
     let stopPct = null, off = true;
     const qty = 2;  // his rules: always 2 contracts
     const parts = {}, tiles = {};
 
     function close() {
-      clearTimeout(timer); clearInterval(tickT); timer = tickT = null; live = null;
+      clearTimeout(timer); clearInterval(tickT); timer = tickT = null; live = null; seq++;
       parts.card.replaceChildren(); box.classList.remove("previewing");
     }
 
     const go = (s) => async () => {
-      close(); side = s; parts.err.textContent = "";
+      close(); parts.err.textContent = "";
+      const mine = ++seq;
       const body = { side: s, qty }; if (stopPct != null) body.stop_pct = stopPct;
       try {
         const t = await api("/api/trade_ticket", { method: "POST", body: JSON.stringify(body) });
+        if (mine !== seq || off) return;  // a newer click (or the ticket going off) replaced this preview
         if (t.error) { parts.err.textContent = t.error; return; }
-        show(t);
+        show(t, s);  // the card's side is the side this token was made for
       } catch (e) { parts.err.textContent = e.message; }
     };
 
@@ -99,7 +102,7 @@
       bar.append(track);
     }
 
-    function show(t) {
+    function show(t, side) {
       close();
       const card = el("div", "t-card " + side);
       const head = el("div", "t-chead");

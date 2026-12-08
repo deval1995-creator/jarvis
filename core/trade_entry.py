@@ -216,6 +216,11 @@ class TicketDesk:
         stop = up(ask * (1 - stop_pct / 100), tick)
         return stop, up(ask * (1 + ib["target_a"]), tick), up(ask * (1 + ib["target_b"]), tick)
 
+    def blocked(self, snap: dict | None, now: float, pending: dict | None = None,
+                ibkr: dict | None = None) -> str | None:
+        """Why a preview would be refused right now (the same check Confirm runs), or None. The HUD shows it."""
+        return self._refusal(snap, now, pending, ibkr)
+
     # ---------- the rules ----------
 
     def _refusal(self, snap: dict, now: float, pending: dict | None, ibkr: dict | None = None) -> str | None:

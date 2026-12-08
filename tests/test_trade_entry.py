@@ -345,7 +345,9 @@ def test_api_ticket_routes_need_the_token(tmp_path):
         assert r.status_code == 200 and "error" in r.json()  # no account reading yet
         r = c.post("/api/trade_ticket", json={"side": "call", "qty": 2}, headers=h)  # stop % optional
         assert r.status_code == 200 and "error" in r.json()
-        assert c.get("/api/position", headers=h).json()["ticket"] == {"stop_pct_default": 15.0, "quotes": [], "card": None}
+        tk = c.get("/api/position", headers=h).json()["ticket"]
+        assert {k: tk[k] for k in ("stop_pct_default", "quotes", "card")} == {"stop_pct_default": 15.0, "quotes": [], "card": None}
+        assert tk["blocked"]  # no IBKR, no reading: says why
         r = c.post("/api/trade_ticket/confirm", json={"token": "x"}, headers=h)
         assert r.status_code == 200 and r.json() == {"ok": False, "error": "ticket expired"}
     conn.close()
@@ -603,3 +605,29 @@ def test_ticket_prices_stream_at_ibkr_speed_only_when_they_change():
     assert tick(3.12, 0.3) == [3.10, 3.12]        # 250 ms passed: the latest price goes out
     assert tick(3.12, 0.6) == [3.10, 3.12]        # nothing on the ticket changed: nothing sent
     assert tick(3.13, 0.9) == [3.10, 3.12, 3.13]
+
+
+def test_status_says_why_the_ticket_is_off():
+    w, _ = watcher()
+    asyncio.run(w.handle(snap()))
+    assert w.status(now=NOW)["ticket"]["blocked"] is None
+    assert "isn't open yet" in w.status(now=at(9, 29))["ticket"]["blocked"]
+    assert "out of date" in w.status(now=at(15, 31))["ticket"]["blocked"]  # a 10:00 reading, at 15:31
+    asyncio.run(w.handle(snap(now=at(15, 31))))
+    assert "15:30" in w.status(now=at(15, 31))["ticket"]["blocked"]
+    asyncio.run(w.handle(snap([held()])))
+    assert "position" in w.status(now=NOW)["ticket"]["blocked"]
+
+
+def test_status_blocked_when_ibkr_is_down():
+    w, _ = watcher(link=FakeLink("down", False, "IB Gateway isn't running"))
+    asyncio.run(w.handle(snap()))
+    assert "IB Gateway isn't running" in w.status(now=NOW)["ticket"]["blocked"]
+
+
+def test_blocked_matches_what_preview_refuses():
+    d = TicketDesk(CFG)
+    for s, now in [(snap(), at(9, 29)), (snap([held()]), NOW), (None, NOW), (snap(now=NOW - 60), NOW)]:
+        why = d.blocked(s, now)
+        assert why and d.preview("call", 2, 15, s, now)["error"] == why
+    assert d.blocked(snap(), NOW) is None

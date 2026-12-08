@@ -312,15 +312,18 @@ class TradeWatcher:
         self._chain_bc = 0.0  # last broadcast caused by a chain quote (they're frequent)
         self._ticket_bc = (0.0, "")  # (when, what) the ticket's prices were last pushed
 
-    def status(self) -> dict:
+    def status(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
         s = dict(self.tracker.state)
         if s.get("status") == "ok" and time.time() - self.tracker.updated > STALE_SECONDS:
             s = {"status": "stale", "text": STATUS_TEXT["stale"], "positions": []}
         s["updated"] = self.tracker.updated or None
         s["rules"] = self.rules.public()
-        # pre-fills the ticket's stop %; the quotes are what the ticket shows (the ATM call and put, bid/ask)
+        # pre-fills the ticket's stop %; the quotes are what the ticket shows (the ATM call and put, bid/ask);
+        # blocked: why a preview would be refused now (the same check Confirm runs), or None
         s["ticket"] = {"stop_pct_default": self.desk.stop_pct_default(), "quotes": self._quotes(),
-                       "card": self.desk.card(self.snap, time.time(), self.chain)}  # the open preview, live
+                       "card": self.desk.card(self.snap, now, self.chain),  # the open preview, live
+                       "blocked": self.desk.blocked(self.snap, now, pending=self.ibkr.trade, ibkr=self.ibkr_view())}
         s["ibkr"] = {**self.ibkr.public(), "link": self.link.status()}
         return s
 

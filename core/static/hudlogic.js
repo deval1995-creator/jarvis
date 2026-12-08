@@ -103,5 +103,19 @@
     return null;
   }
 
-  globalThis.JarvisLogic = { etNow, layoutFor, clampPos, isHidden, ranToday, hmOf, morningCheck, systemsSummary, nearestZones, forwardFor };
+  // Whether he's in a trade. Only an "ok" reading can say; anything else (Core offline, the watcher starting or
+  // reconnecting) keeps what we last knew, so a blip mid-trade never reads as flat. null = not known yet.
+  function holdingFrom(prev, reading) {
+    if (!reading || reading.status !== "ok") return prev ?? null;
+    return (reading.positions || []).length > 0;
+  }
+
+  // Column stacking: a layout's own panels first (by order, then as added); panels brought in from the other
+  // layout go underneath, so nothing appears above the ticket.
+  const stackOrder = (list) => list.map((p, i) => [p, i])
+    .sort(([a, i], [b, j]) => (!!a.forced - !!b.forced) || (a.order || 0) - (b.order || 0) || i - j)
+    .map(([p]) => p.id);
+
+  globalThis.JarvisLogic = { etNow, layoutFor, clampPos, isHidden, ranToday, hmOf, morningCheck, systemsSummary, nearestZones, forwardFor,
+                             holdingFrom, stackOrder };
 })();

@@ -168,4 +168,27 @@ test('which panel an event brings forward', () => {
   assert.equal(L.forwardFor({ type: 'delta' }), null);
 });
 
+// ---------- holdingFrom (I1: unknown is not flat) ----------
+test('only an ok reading changes whether he is holding', () => {
+  const pos = (status, positions) => ({ status, positions });
+  assert.equal(L.holdingFrom(null, pos('ok', [{}])), true);
+  assert.equal(L.holdingFrom(true, pos('ok', [])), false);
+  for (const s of ['error', 'starting', 'connecting', 'loading', 'disconnected', 'stale'])
+    assert.equal(L.holdingFrom(true, pos(s, [])), true, s);
+  assert.equal(L.holdingFrom(false, pos('connecting', [{}])), false);
+  assert.equal(L.holdingFrom(true, null), true);
+  assert.equal(L.holdingFrom(null, pos('error', [])), null);
+});
+
+// ---------- stackOrder (I2: forced panels go below a layout's own) ----------
+test('panels brought in from the other layout stack below the native ones', () => {
+  const list = [
+    { id: 'routines', order: 2, forced: true },
+    { id: 'position', order: 1, forced: false },
+    { id: 'ticket', order: 2, forced: false },
+  ];
+  assert.deepEqual(plain(L.stackOrder(list)), ['position', 'ticket', 'routines']);
+  assert.deepEqual(plain(L.stackOrder([{ id: 'a', order: 2 }, { id: 'b', order: 1 }, { id: 'c', order: 2 }])), ['b', 'a', 'c']);
+});
+
 console.log(`hudlogic: ${n} tests passed`);

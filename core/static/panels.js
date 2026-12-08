@@ -65,7 +65,8 @@
   // Unmoved panels stack in their column; moved ones stay where Deval put them (kept on screen).
   function reflow() {
     const cols = { left: TOP, right: TOP };
-    const list = [...panels.values()].filter(visible).sort((a, b) => a.order - b.order);
+    const vis = [...panels.values()].filter(visible);
+    const list = L.stackOrder(vis).map((id) => panels.get(id));
     for (const p of list) {
       const saved = load(posKey(p), null), s = size(p);
       if (p.floating) continue;  // windows Jarvis opens place themselves
@@ -86,7 +87,7 @@
     const hidden = hiddenMap(), day = today();
     for (const p of panels.values()) {
       const inLayout = p.layout === "any" || p.layout === layout;
-      const show = p.active && (p.forced || (inLayout && !L.isHidden(hidden, p.id, day)));
+      const show = p.active && (p.forced || (inLayout && !(p.closable && L.isHidden(hidden, p.id, day))));
       p.el.classList.toggle("off", !show);
     }
     reflow();

@@ -14,7 +14,7 @@
   const posBody = el("div");
   pos.body.append(posBody);
   // ---------- Ticket ----------
-  const tk = P.add("ticket", { title: "TICKET", layout: "market", col: "left", order: 2, width: 340 });
+  const tk = P.add("ticket", { title: "TICKET", layout: "market", col: "left", order: 2, width: 340, closable: false });
   const ticketBox = el("div", "ticket");
   tk.body.append(ticketBox);
   tk.head.textContent = "IBKR";
@@ -106,14 +106,17 @@
   async function loadPosition() { try { onPosition(await api("/api/position")); } catch { onPosition({ status: "error", text: "Can't reach the Core", positions: [] }); } }
 
   // A position opening, or IBKR dropping during market hours, brings the panel back: once, on the change.
-  let lastForward = null;
+  // Only "ok" readings count: a Core restart or reconnect isn't a change, so a ✕'d panel isn't pulled back by it.
+  let lastForward = null, holding = null;
   function onPosition(st) {
     renderPosition(st);
-    const now = L.etNow(), hours = (H.today?.market_day ?? true) && now.hm >= "09:20" && now.hm < "16:00";
-    const want = L.forwardFor({ type: "position", ...st });
-    const holding = st.status === "ok" && (st.positions || []).length > 0;
-    if (want && want !== lastForward && (holding || hours)) P.forward(want);
-    lastForward = want;
+    holding = L.holdingFrom(holding, st);
+    if (st.status === "ok") {
+      const now = L.etNow(), hours = (H.today?.market_day ?? true) && now.hm >= "09:20" && now.hm < "16:00";
+      const want = L.forwardFor({ type: "position", ...st });
+      if (want && want !== lastForward && (holding || hours)) P.forward(want);
+      lastForward = want;
+    }
     renderMorning(); decideLayout();
   }
 
@@ -174,8 +177,8 @@
     const d = new Date().getDay(); return d > 0 && d < 6;  // the Core can't say: weekdays
   }
   function decideLayout() {
-    const st = H.position, holding = !!st && st.status === "ok" && (st.positions || []).length > 0;
-    const l = L.layoutFor(L.etNow(), marketDay(), holding, override());
+    if (!H.position) return;  // nothing heard yet: don't guess "flat" and flip the page under an open trade
+    const l = L.layoutFor(L.etNow(), marketDay(), holding === true, override());
     P.setLayout(l);
     document.getElementById("modeName").textContent = l === "market" ? "MARKET OPEN · QQQ 0DTE" : "PERSONAL ASSISTANT";
     for (const b of document.querySelectorAll("#layoutToggle button")) b.classList.toggle("on", b.dataset.layout === l);

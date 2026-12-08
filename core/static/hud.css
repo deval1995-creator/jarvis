@@ -288,3 +288,4 @@ body.market #orb { top: 40%; width: min(52vh, 44vw); }
 .pitem input { accent-color: var(--accent); }
 .dnote { margin-top: auto; padding-top: 16px; font-size: 12px; color: var(--dim); }
 .dnote a { color: var(--accent); }
+.wb.stale > :not(.reason) { opacity: .45; }

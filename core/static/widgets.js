@@ -120,8 +120,9 @@
   // ---------- Markets: QQQ (the 09:27 zones price, with its time) and the next red-folder event ----------
   const markets = P.add("markets", { title: "MARKETS", layout: "day", col: "right", order: 2, width: 300 });
   H.zones = null;
+  let zonesErr = null;
   async function loadZones() {
-    try { H.zones = await api("/api/zones"); } catch { H.zones = null; }
+    try { H.zones = await api("/api/zones"); zonesErr = null; } catch (e) { zonesErr = e.message || "error"; }
     renderMarkets(); H.emit("zones", H.zones);
   }
   function renderMarkets() {
@@ -131,7 +132,7 @@
       const fresh = (z.date || "") === day;
       b.append(row(span("", "QQQ"), span("num", z.price.toFixed(2))));
       b.append(row(span("dim small", fresh ? "at the 09:27 zones" : "last zones"), span("num dim small", z.at ? (fresh ? "" : z.at.slice(5, 10) + " ") + z.at.slice(11, 16) : "")));
-    } else b.append(row(span("", "QQQ"), span("dim", "no price yet")));
+    } else b.append(row(span("", "QQQ"), span("dim", zonesErr ? "can't reach the Core" : "no price yet")));
     const e = H.today && H.today.next_event;
     const when = e ? (e.at.slice(0, 10) === day ? e.hm : `${e.day || new Date(e.at).toLocaleDateString([], { weekday: "short" })} ${e.hm}`) : "";
     b.append(row(span("", "Next red folder"), span("num dim", e ? when : H.today ? "none this week" : "–")));
@@ -139,13 +140,25 @@
   }
 
   // ---------- bring panels forward when something happens ----------
+  // Core offline: what's shown is the last thing heard, so say so, grey it and switch its buttons off.
+  function markStale(p) {
+    p.body.classList.toggle("stale", !H.coreUp);
+    if (H.coreUp) return;
+    p.body.prepend(reason("Core offline: last known, not live"));
+    p.body.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  }
+  const staleAfter = (fn, p) => (...a) => { fn(...a); markStale(p); };
+  renderToday = staleAfter(renderToday, today);
+  renderRoutines = staleAfter(renderRoutines, routines);
+  renderMarkets = staleAfter(renderMarkets, markets);
+
   H.on("*", (ev, type) => {
     if (type === "position") return;  // the market widgets decide that one (only on a change, in market hours)
     const id = L.forwardFor(ev);
     if (id) P.forward(id);
   });
 
-  H.on("core", (up) => { if (up) { loadToday(); loadRoutines(); loadZones(); } renderSystems(); });
+  H.on("core", (up) => { if (up) { loadToday(); loadRoutines(); loadZones(); } else { renderToday(); renderRoutines(); renderMarkets(); } renderSystems(); });
   H.on("routine", (ev) => { loadRoutines(); if (ev.routine === "premarket_zones" && ev.status === "done") loadZones(); });
   for (const t of ["status", "mic", "timings"]) H.on(t, renderSystems);
   setInterval(loadToday, 10 * 60000);

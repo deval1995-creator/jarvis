@@ -322,13 +322,14 @@
   }
   const THEME = { c1: [92, 200, 255], c2: [30, 70, 210], hot: [225, 248, 255], think: [185, 160, 255] };
   let face = null;
+  // A face that can't start (no WebGL2, a shader the driver won't compile) must never stop the page connecting.
   if (params.get("face") !== "orb" && window.SwarmV2) {
-    face = new SwarmV2($("swarm"), faceInput, () => THEME);
-    if (face.failed) face = null;
+    try { face = new SwarmV2($("swarm"), faceInput, () => THEME); if (face.failed) face = null; }
+    catch (e) { console.error("swarm face failed, using the orb:", e); face = null; }
   }
-  if (!face) {  // no WebGL2 / float buffers (or ?face=orb): the old orb
+  if (!face) {  // no WebGL2 / float buffers / shader failure (or ?face=orb): the old orb
     $("swarm").hidden = true; $("orb").hidden = false;
-    face = new JarvisOrb($("orb"), faceInput);
+    try { face = new JarvisOrb($("orb"), faceInput); } catch (e) { console.error("orb face failed:", e); }
   }
 
   // ---------- clock ----------

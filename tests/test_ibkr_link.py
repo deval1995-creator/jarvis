@@ -289,3 +289,21 @@ def test_buy_with_a_known_contract_id_skips_the_lookup():
 def test_connect_failures_are_said_plainly(err, said):
     from core.ibkr import plain_why
     assert plain_why(err) == said
+
+
+def test_watch_chain_moves_to_the_new_day_at_the_same_strikes():
+    """A Core left running overnight: today's 651 call is a new contract, not yesterday's (which no longer trades)."""
+    fake = FakeIB()
+    link, events = link_with(fake)
+
+    async def go():
+        await link.connect_once()
+        await link.watch_chain("20261209", [("C", 651.0), ("P", 648.0)])
+        await link.watch_chain("20261210", [("C", 651.0), ("P", 648.0)])  # the next morning, same strikes
+        for t in fake.tickers[2:]:
+            t.bid, t.ask = 2.95, 3.00
+            t.updateEvent.emit(t)
+    asyncio.run(go())
+    assert sorted(fake.cancelled_md) == [648.0, 651.0]  # yesterday's stopped
+    assert [t.contract.lastTradeDateOrContractMonth for t in fake.tickers] == ["20261209"] * 2 + ["20261210"] * 2
+    assert {e["expiry"] for e in events if e["kind"] == "chain_quote"} == {"20261210"}

@@ -268,20 +268,21 @@ class IbkrLink:
         if self.ib is None:
             return
         chain = getattr(self, "_chain", {})
-        want = {(r, float(k)) for r, k in strikes}
+        # keyed by the expiry too: a Core left running overnight must swap yesterday's contracts for today's
+        want = {(expiry, r, float(k)) for r, k in strikes}
         for key in [k for k in chain if k not in want]:
             try:
                 self.ib.cancelMktData(chain.pop(key).contract)
             except Exception:
                 log.debug("ibkr: cancelMktData failed", exc_info=True)
-        new = [Option("QQQ", expiry, k, r, "SMART", currency="USD", tradingClass="QQQ") for r, k in sorted(want - set(chain))]
+        new = [Option("QQQ", expiry, k, r, "SMART", currency="USD", tradingClass="QQQ") for _, r, k in sorted(want - set(chain))]
         if new:
             await self.ib.qualifyContractsAsync(*new)
         for con in new:
             if not con.conId:
                 continue  # no such strike today
             tk = self.ib.reqMktData(con, "", False, False)
-            chain[(con.right[:1], float(con.strike))] = tk
+            chain[(expiry, con.right[:1], float(con.strike))] = tk
             self._contracts[con.conId] = con  # a ticket buy of it needs no second lookup
 
             def push(t, con=con):

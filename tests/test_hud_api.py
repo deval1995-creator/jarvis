@@ -90,7 +90,7 @@ def test_hud_css_is_served_as_css(client):
 def test_ticket_logic_is_served_and_loaded_by_both_pages(client):
     r = client.get("/static/ticketlogic.js")
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/javascript")
-    for page in ("/", "/ticket"):
+    for page in ("/", "/ticket", "/classic"):  # every page that uses ticket.js
         html = client.get(page).text
         assert "/static/ticketlogic.js" in html, page
         assert html.index("/static/ticketlogic.js") < html.index("/static/ticket.js"), page

@@ -36,7 +36,7 @@ How it's built: **a port of the desk's Scout to Python inside the Core** (my cal
 
 **Filter.** A posting matches when all of these hold:
 - the title says intern, internship, co-op, work term or student, and not senior, staff, principal, manager, director, new grad or PhD;
-- the title names a data engineering role: data engineer(ing), ETL, ELT, data pipeline, data platform, data infrastructure, data warehouse/warehousing, analytics engineer(ing), big data, data integration, data developer;
+- the title names one of these roles: data engineer, data engineering, ETL, ELT, data pipeline, data platform (Deval's list; nothing wider);
 - the term is the one wanted (Summer 2027 today), or the posting doesn't say;
 - the location is one of the listed places, or remote in the listed country;
 - it was posted within `max_age_days`.
@@ -54,6 +54,8 @@ All of these values live in `jobs.json`.
 - `GET /api/jobs` returns the same list, for the HUD and later steps.
 
 **Links in windows.** HUD window items don't carry links yet. Items get an optional `url` (http/https only, anything else dropped) shown as a link that opens in the browser. Other windows are unaffected.
+
+Not filtered on, for now: AWS. Deval's choice: first see what the six roles find; an AWS filter or tag can come later.
 
 ## Left to the builder
 

@@ -38,7 +38,7 @@ How it's built: **a port of the desk's Scout to Python inside the Core** (my cal
 - the title says intern, internship, co-op, work term or student, and not senior, staff, principal, manager, director, new grad or PhD;
 - the title names one of these roles: data engineer, data engineering, ETL, ELT, data pipeline, data platform (Deval's list; nothing wider);
 - the term is the one wanted (Summer 2027 today), or the posting doesn't say. The term is read from the board's term field, the title **and the description** (see "Reading the term" below). "N/A", "TBD" and an empty list count as not saying (the desk wrongly dropped "N/A");
-- the location is in the wanted province, anywhere in it (Deval's choice): the text names the province ("Ontario") or its code as a whole word after a comma ("Toronto, ON", "ON, Canada"), or names a city in a list of that province's cities, for postings written like "Toronto, Canada"; or it is remote in the wanted country ("Remote in Canada"; "Remote in USA" is not). A posting with several locations matches if any one does;
+- the location is in the wanted province, anywhere in it (Deval's choice); see "Reading the location" below;
 - it is still open on its board;
 - it was posted within `max_age_days`.
 Every word is matched as a whole word, case ignored ("intern" doesn't match "internal", "ON" doesn't match "Boston"). All of these values live in `jobs.json`.
@@ -50,6 +50,15 @@ Every word is matched as a whole word, case ignored ("intern" doesn't match "int
 - The window shows the term and the words it came from.
 
 Tried on the 16 Ontario data engineering postings the desk saved (20 Dec): every decision right, including Super.com (Winter, dropped), General Motors ("2027 Winter", dropped), Saputo ("May 10 to August 13, 2027", kept) and Rivian/VW ("May 17, 2027 - December 17, 2027", kept). These become the tests.
+
+**Reading the location.** A location field may list several places (split on `;`, `|`, `•`, ` / ` and " or "); the posting matches if any one is in Ontario. Each place is one of three:
+- **Ontario:** it says "Ontario", or "ON" after a comma ("Oshawa, ON", "ON, Canada"); or it names a city on the Ontario city list (in `jobs.json`) and no other state, province or country ("Toronto, Canada"); or it is remote in Canada ("Remote in Canada").
+- **Elsewhere:** it names another state or province code after a comma ("Cambridge, MA", "Vancouver, BC"), or another country ("London, UK", "Remote in USA", "United States"), or a city not on the list. This is fix 2: a city name alone no longer wins over the state after it, so "Cambridge, MA" is not Cambridge, Ontario.
+- **Unclear:** empty, or "Remote", "Hybrid", "Multiple locations" and the like with no country; "Canada" alone; or a city whose name is shared with a better-known place elsewhere (London, Cambridge, Waterloo, Hamilton, Windsor, Kingston, Burlington, Milton, Concord, Richmond Hill, Peterborough, Belleville) with no province or country.
+
+Any Ontario place → match. Only "elsewhere" → no match. Otherwise (Deval's ask, 20 Dec) the **description** decides: it names Ontario or an Ontario city whose name isn't shared → match; it names only places elsewhere (US remote, a US or other Canadian city) → no match; it says nothing → kept, shown as "location unclear" so Deval can check. The window shows where the location came from.
+
+Tried on the 153 data engineering internship titles the desk saved (20 Dec): 16 kept as Ontario, 137 dropped, all correctly, including Cambridge, MA; London, UK; Vancouver and Calgary; and "Remote in USA". None of those needed the description, so the unclear cases are tested with written examples.
 
 **Schedule.** Weekdays every hour 07:00–20:00 ET, otherwise every 3 hours. A run that's due while one is running waits. It runs on weekends too (boards post then), but quietly as always.
 

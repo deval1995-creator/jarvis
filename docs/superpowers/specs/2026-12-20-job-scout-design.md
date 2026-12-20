@@ -37,11 +37,19 @@ How it's built: **a port of the desk's Scout to Python inside the Core** (my cal
 **Filter.** A posting matches when all of these hold:
 - the title says intern, internship, co-op, work term or student, and not senior, staff, principal, manager, director, new grad or PhD;
 - the title names one of these roles: data engineer, data engineering, ETL, ELT, data pipeline, data platform (Deval's list; nothing wider);
-- the term is the one wanted (Summer 2027 today), or the posting doesn't say. "N/A", "TBD" and an empty list count as not saying (the desk wrongly dropped "N/A");
+- the term is the one wanted (Summer 2027 today), or the posting doesn't say. The term is read from the board's term field, the title **and the description** (see "Reading the term" below). "N/A", "TBD" and an empty list count as not saying (the desk wrongly dropped "N/A");
 - the location is in the wanted province, anywhere in it (Deval's choice): the text names the province ("Ontario") or its code as a whole word after a comma ("Toronto, ON", "ON, Canada"), or names a city in a list of that province's cities, for postings written like "Toronto, Canada"; or it is remote in the wanted country ("Remote in Canada"; "Remote in USA" is not). A posting with several locations matches if any one does;
 - it is still open on its board;
 - it was posted within `max_age_days`.
 Every word is matched as a whole word, case ignored ("intern" doesn't match "internal", "ON" doesn't match "Boston"). All of these values live in `jobs.json`.
+
+**Reading the term.** Titles and term fields often don't say, or say wrongly; descriptions usually do ("Winter Term: January 4 – April 30, 2027", "a summer term position (May to August 2027)"). So, for every posting that passes the other rules:
+- **Where the text comes from:** Greenhouse, Lever and Ashby return the description with the posting. SimplifyJobs postings link out, so the Scout fetches that page's text once (a few a day). The text is stored with the job, never fetched twice.
+- **What counts as a term:** a season with a year in either order ("Summer 2027", "Winter Term 2027", "2027 Winter"; spring counts as winter, autumn as fall), or a month range with a year ("May to August 2027", "January 4 – April 30, 2027", "May 17, 2027 - December 17, 2027"), whose start month gives the season: January–April winter, May–August summer, September–December fall. A lone month ("returning to school in September 2027") is not a term.
+- **Decision:** the wanted term found anywhere → keep (a May–December 8-month term starts in May, so it's kept). Only other terms found → drop. Nothing found → keep, shown as "term not stated" so Deval can check.
+- The window shows the term and the words it came from.
+
+Tried on the 16 Ontario data engineering postings the desk saved (20 Dec): every decision right, including Super.com (Winter, dropped), General Motors ("2027 Winter", dropped), Saputo ("May 10 to August 13, 2027", kept) and Rivian/VW ("May 17, 2027 - December 17, 2027", kept). These become the tests.
 
 **Schedule.** Weekdays every hour 07:00–20:00 ET, otherwise every 3 hours. A run that's due while one is running waits. It runs on weekends too (boards post then), but quietly as always.
 

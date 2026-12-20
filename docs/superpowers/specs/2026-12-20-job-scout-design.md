@@ -37,10 +37,11 @@ How it's built: **a port of the desk's Scout to Python inside the Core** (my cal
 **Filter.** A posting matches when all of these hold:
 - the title says intern, internship, co-op, work term or student, and not senior, staff, principal, manager, director, new grad or PhD;
 - the title names one of these roles: data engineer, data engineering, ETL, ELT, data pipeline, data platform (Deval's list; nothing wider);
-- the term is the one wanted (Summer 2027 today), or the posting doesn't say;
-- the location is one of the listed places, or remote in the listed country;
+- the term is the one wanted (Summer 2027 today), or the posting doesn't say. "N/A", "TBD" and an empty list count as not saying (the desk wrongly dropped "N/A");
+- the location is in the wanted province, anywhere in it (Deval's choice): the text names the province ("Ontario") or its code as a whole word after a comma ("Toronto, ON", "ON, Canada"), or names a city in a list of that province's cities, for postings written like "Toronto, Canada"; or it is remote in the wanted country ("Remote in Canada"; "Remote in USA" is not). A posting with several locations matches if any one does;
+- it is still open on its board;
 - it was posted within `max_age_days`.
-All of these values live in `jobs.json`.
+Every word is matched as a whole word, case ignored ("intern" doesn't match "internal", "ON" doesn't match "Boston"). All of these values live in `jobs.json`.
 
 **Schedule.** Weekdays every hour 07:00–20:00 ET, otherwise every 3 hours. A run that's due while one is running waits. It runs on weekends too (boards post then), but quietly as always.
 

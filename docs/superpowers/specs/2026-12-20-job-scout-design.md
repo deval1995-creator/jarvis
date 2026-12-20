@@ -1,0 +1,60 @@
+# Job Scout in Jarvis: design
+
+## Why
+
+Deval is looking for a data engineering internship or co-op for the program's work term. A job search already exists in the old desk (`Tempo_Automation\desk`, Node), but it is a separate app that has been stopped since 11 Dec, and its search is wider than wanted. Deval wants the search inside the Jarvis Deval uses every day, and narrowed to data engineering only. This is the first step: finding jobs. Ranking against the resume and applying are later steps.
+
+## Goals
+
+- Jarvis finds new **data engineering** internship and co-op postings on its own, on a schedule.
+- New matches show in a **Jobs window in the HUD**, with a link to each posting, and a **silent pop-up** when new ones appear.
+- The same job found twice (two boards, or a re-post) shows once.
+
+## Non-goals (for this step)
+
+- Ranking against the resume, and applying (later steps).
+- LinkedIn search (needs Deval's LinkedIn session; a separate step once the boards work).
+- Retiring or changing the old desk. It stays as it is (stopped). My call: it is not touched, so nothing relied on breaks; it can be retired it later.
+
+## Anti-goals
+
+- Never speak about jobs, and never interrupt during market hours. A job pop-up must never cover or delay anything trading-related.
+- No personal details in the repo (public): the home area, target terms, company list and filters live in `%LOCALAPPDATA%\Jarvis\jobs.json`, not in code, tests or docs.
+- A job board that is down or slow must never slow or break the Core: every fetch has a timeout, runs off the event loop, and a failure is logged and skipped.
+
+## Approaches considered
+
+1. **A Jobs window in the HUD plus a silent pop-up** (picked by Deval). Quiet; Deval looks when convenient.
+2. The same, but spoken. Rejected: it can interrupt a trade.
+3. One morning summary at a set time. Rejected: jobs found later in the day wait until tomorrow, and early applicants are screened first.
+
+How it's built: **a port of the desk's Scout to Python inside the Core** (my call). The alternatives were calling the old Node desk from Jarvis (two apps to keep running, the setup this moves away from) or reading the desk's database (same problem). The desk's Scout is ~700 lines, and the part needed (boards, filters, duplicates) is about half of it.
+
+## What it does
+
+**Sources** (public JSON, no login), as in the desk: the SimplifyJobs Summer 2027 list, and company boards on Greenhouse, Lever and Ashby. The list of companies is in `jobs.json`, seeded from the desk's list.
+
+**Filter.** A posting matches when all of these hold:
+- the title says intern, internship, co-op, work term or student, and not senior, staff, principal, manager, director, new grad or PhD;
+- the title names a data engineering role: data engineer(ing), ETL, ELT, data pipeline, data platform, data infrastructure, data warehouse/warehousing, analytics engineer(ing), big data, data integration, data developer;
+- the term is the one wanted (Summer 2027 today), or the posting doesn't say;
+- the location is one of the listed places, or remote in the listed country;
+- it was posted within `max_age_days`.
+All of these values live in `jobs.json`.
+
+**Schedule.** Weekdays every hour 07:00–20:00 ET, otherwise every 3 hours. A run that's due while one is running waits. It runs on weekends too (boards post then), but quietly as always.
+
+**Store.** A `jobs` table in `jarvis.db`: id (source + its id), source, company, title, location, url, posted_at, first_seen, last_seen, open, match, dupe_of. A job no longer on its board is marked closed.
+
+**Duplicates.** Same company (normalised) and the same title words in the same city = one job; the first one found is kept.
+
+**Showing it.**
+- After a run that found new matches: a pop-up, never spoken: "2 new data engineering jobs: Stripe, Databricks." It opens or refreshes the Jobs window.
+- The Jobs window lists open matches, newest first (up to 20): company · title, location · term · source, "new" for the last 24 h, and the posting's link. It can be opened any time from the HUD's routines list ("Job scout: run now") and by asking Jarvis.
+- `GET /api/jobs` returns the same list, for the HUD and later steps.
+
+**Links in windows.** HUD window items don't carry links yet. Items get an optional `url` (http/https only, anything else dropped) shown as a link that opens in the browser. Other windows are unaffected.
+
+## Left to the builder
+
+The exact layout of `jobs.json`, the module split, and the fetch library (the Core already uses `urllib`); the wording of the window and the pop-up, within the above.

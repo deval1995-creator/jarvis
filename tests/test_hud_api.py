@@ -94,3 +94,41 @@ def test_ticket_logic_is_served_and_loaded_by_both_pages(client):
         html = client.get(page).text
         assert "/static/ticketlogic.js" in html, page
         assert html.index("/static/ticketlogic.js") < html.index("/static/ticket.js"), page
+
+
+def _jobs_client(tmp_path, monkeypatch, with_settings):
+    from fastapi.testclient import TestClient
+
+    from core import db, jobs
+    from core.api import create_app
+    from tests.test_api import FakeBackend, no_claude_review
+
+    monkeypatch.setenv("JARVIS_DATA_DIR", str(tmp_path))
+    if with_settings:
+        (tmp_path / "jobs.json").write_text('{"province": "Ontario"}', encoding="utf-8")
+    conn = db.connect(tmp_path / "j.db")
+    jobs.save_batch(conn, [{"id": "greenhouse:lyft:1", "source": "greenhouse", "company": "Lyft",
+                            "title": "Data Engineer Intern", "location": "Toronto, ON", "url": "https://x.test/1",
+                            "description": "d", "terms": [], "open": True}], "greenhouse:lyft:", "2026-12-20T10:00:00+00:00")
+    conn.execute("update jobs set match = 1, term = 'Summer 2027', place = 'Ontario'")
+    app = create_app(conn=conn, backend_factory=FakeBackend, token=TOKEN, review_runner=no_claude_review)
+    return TestClient(app, base_url="http://127.0.0.1:8765")
+
+
+def test_api_jobs_off_without_settings(tmp_path, monkeypatch):
+    with _jobs_client(tmp_path, monkeypatch, with_settings=False) as c:
+        assert c.get("/api/jobs").status_code == 401
+        d = c.get("/api/jobs", headers=AUTH).json()
+    assert d == {"enabled": False, "last_scan": None, "errors": {}, "jobs": []}
+
+
+def test_api_jobs_lists_matches(tmp_path, monkeypatch):
+    with _jobs_client(tmp_path, monkeypatch, with_settings=True) as c:
+        d = c.get("/api/jobs", headers=AUTH).json()
+    assert d["enabled"] is True
+    assert [(j["company"], j["url"], j["term"]) for j in d["jobs"]] == [("Lyft", "https://x.test/1", "Summer 2027")]
+
+
+def test_show_jobs_is_an_allowed_tool():
+    from core import tools_mcp
+    assert "mcp__tools__show_jobs" in tools_mcp.ALLOWED_TOOLS

@@ -187,10 +187,22 @@ def _clean_table(table) -> dict | None:
     return {"columns": cols, "rows": rows}
 
 
+def _link(v: Any) -> str | None:
+    """An http(s) link of at most 500 characters, else None (no javascript:, data:, file: ...)."""
+    url = v.strip() if isinstance(v, str) else ""
+    return url if url.lower().startswith(("https://", "http://")) and len(url) <= 500 else None
+
+
 def _clean_items(items) -> list[dict] | None:
     items = [i for i in (items or []) if isinstance(i, dict)][:MAX_ITEMS]
-    return [{"when": _text(i.get("when"), 60), "title": _text(i.get("title"), 160),
-             "detail": _text(i.get("detail"), 300)} for i in items] or None
+    out = []
+    for i in items:
+        item = {"when": _text(i.get("when"), 60), "title": _text(i.get("title"), 160),
+                "detail": _text(i.get("detail"), 300)}
+        if _link(i.get("url")):
+            item["url"] = _link(i.get("url"))
+        out.append(item)
+    return out or None
 
 
 def _clean_graph(graph) -> dict | None:

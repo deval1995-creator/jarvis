@@ -125,3 +125,16 @@ def test_show_architecture_opens_a_diagram_window():
     asyncio.run(board.show(architecture.window("trades")))
     (w,) = board.list()
     assert w["title"] == "Trade watching and rules" and w["size"] == "full" and w["panels"][0]["type"] == "diagram"
+
+
+def test_items_keep_only_web_links():
+    w = clean_window({"title": "Jobs", "items": [
+        {"title": "ok", "url": "https://x.io/j/1"},
+        {"title": "script", "url": "javascript:alert(1)"},
+        {"title": "ftp", "url": "ftp://x"},
+        {"title": "too long", "url": "https://x.io/" + "a" * 600},
+        {"title": "none"},
+    ]})
+    items = w["panels"][0]["items"]
+    assert items[0]["url"] == "https://x.io/j/1"
+    assert all("url" not in i for i in items[1:])

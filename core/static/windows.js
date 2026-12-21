@@ -34,7 +34,13 @@
       const list = el("div", "items");
       for (const it of pn.items) {
         const row = el("div", "it"), right = el("div");
-        right.append(el("div", "", it.title));
+        if (it.url && /^https?:\/\//i.test(it.url)) {  // the Core keeps only http(s) links
+          const a = el("a", "", it.title);
+          a.href = it.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+          const t = el("div"); t.append(a); right.append(t);
+        } else {
+          right.append(el("div", "", it.title));
+        }
         if (it.detail) right.append(el("div", "d", it.detail));
         row.append(el("div", "wh", it.when || ""), right);
         list.append(row);

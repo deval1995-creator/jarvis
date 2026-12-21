@@ -22,7 +22,7 @@ from core import tavily
 from core import weather as wx
 
 SERVER_NAME = "tools"
-TOOL_NAMES = ["weather", "search", "read_page", "places", "mark_zones", "zones_today", "trade_status", "trade_rules", "draw_level", "clear_my_drawings", "browser_open", "browser_read", "browser_follow",
+TOOL_NAMES = ["weather", "search", "read_page", "places", "mark_zones", "zones_today", "trade_status", "trade_rules", "draw_level", "clear_my_drawings", "show_jobs", "browser_open", "browser_read", "browser_follow",
               "browser_back", "browser_scroll", "browser_reveal", "browser_screenshot", "browser_click", "browser_type"]
 # These act on a web page; they go through an approval card (connectors.NEEDS_APPROVAL)
 # rather than being allowed outright.
@@ -294,6 +294,23 @@ def build_tools_server(board=None, browser: br.Browser | None = None, conn=None,
     async def browser_type(args):
         return await _browse(browser.type(args["ref"], args["text"], bool(args.get("submit"))))
 
+    @tool("show_jobs", "Show the Job Scout's open data engineering internship and co-op matches in the Jobs window "
+          "(company, title, location, term, link). Use when Deval asks about jobs or internships the Scout found. "
+          "Then say one short sentence; don't read the list out.", {"type": "object", "properties": {}})
+    async def show_jobs(args):
+        from datetime import datetime, timezone
+
+        from core import jobs
+        settings = jobs.load_settings()
+        if settings is None:
+            return _ok({"error": f"The Job Scout is off: no settings file at {jobs.settings_path()}."})
+        rows = jobs.matches(conn) if conn is not None else []
+        if board is not None:
+            await board.show(jobs.jobs_window(rows, datetime.now(timezone.utc), province=settings.get("province", ""),
+                                              status=jobs.status(conn) if conn is not None else None))
+        return _ok({"open_matches": len(rows), "shown": board is not None,
+                    "companies": list(dict.fromkeys(r["company"] for r in rows))[:10]})
+
     return create_sdk_mcp_server(name=SERVER_NAME, version="1.0.0", tools=[
-        weather, search, read_page, places, mark_zones, zones_today, trade_status, trade_rules, draw_level, clear_my_drawings, browser_open, browser_read, browser_follow, browser_back,
+        weather, search, read_page, places, mark_zones, zones_today, trade_status, trade_rules, draw_level, clear_my_drawings, show_jobs, browser_open, browser_read, browser_follow, browser_back,
         browser_scroll, browser_reveal, browser_screenshot, browser_click, browser_type])

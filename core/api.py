@@ -426,6 +426,14 @@ def create_app(
         from core import tradingview
         return tradingview.last_zones() or {}
 
+    @app.get("/api/jobs", dependencies=[Depends(require_token)])
+    async def get_jobs() -> dict:  # the Job Scout's open matches (core/jobs.py); off without the local jobs.json
+        from core import jobs
+        if jobs.load_settings() is None:
+            return {"enabled": False, "last_scan": None, "errors": {}, "jobs": []}
+        st = jobs.status(conn)
+        return {"enabled": True, "last_scan": st.get("at"), "errors": st.get("errors") or {}, "jobs": jobs.matches(conn)}
+
     @app.post("/api/message", dependencies=[Depends(require_token)])
     async def process_message(body: MessageIn) -> dict:
         if body.source not in SOURCES:

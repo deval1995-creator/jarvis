@@ -37,7 +37,7 @@ def test_lever():
     j = jobs[0]
     assert (j["company"], j["title"], j["location"]) == ("Wave", "Data Platform Co-op", "Toronto, ON; Remote in Canada")
     assert j["description"] == "Work on our data platform. Term May to August 2027 Apply by January."
-    assert j["posted_at"].startswith("2025-12-16T")
+    assert j["posted_at"].startswith("2026-12-12T")
     assert j["url"] == "https://jobs.lever.co/wave/a1"
 
 
@@ -55,7 +55,7 @@ def test_simplify():
     assert [j["open"] for j in jobs] == [True, False]
     assert jobs[0]["description"] is None
     assert jobs[0]["terms"] == ["Summer 2027"]
-    assert jobs[0]["posted_at"].startswith("2025-12-06T")
+    assert jobs[0]["posted_at"].startswith("2026-12-12T")
 
 
 def test_a_simplify_title_without_intern_still_counts():

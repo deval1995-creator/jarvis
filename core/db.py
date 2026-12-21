@@ -209,6 +209,33 @@ MIGRATIONS: list[str] = [
     """
     drop table zone_days;
     """,
+    # v12: the Job Scout's postings (core/jobs.py).
+    """
+    create table jobs (
+        id          text primary key,  -- source:board:posting id
+        source      text not null,     -- greenhouse | lever | ashby | simplify
+        company     text,
+        title       text,
+        location    text,
+        url         text,
+        description text,              -- plain text; '' = a page fetch failed, don't retry
+        terms       text,              -- JSON list from the feed
+        internship  integer not null default 0,  -- the feed lists only internships
+        posted_at   text,
+        first_seen  text not null,
+        last_seen   text not null,
+        open        integer not null default 1,
+        match       integer not null default 0,
+        why         text,
+        term        text,
+        term_said   text,
+        place       text,
+        place_said  text,
+        dupe_of     text,
+        notified_at text
+    );
+    create index jobs_match on jobs (match, open, dupe_of);
+    """,
 ]
 
 

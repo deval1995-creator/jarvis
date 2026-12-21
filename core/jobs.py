@@ -11,11 +11,12 @@ import logging
 import os
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from core.jobs_rules import Rules, judge, title_ok
 from core.jobs_sources import feeds, get_json, get_text
+from core.scheduler import ET
 
 log = logging.getLogger("jarvis.jobs")
 
@@ -172,3 +173,75 @@ def matches(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
                         "posted_at, first_seen from jobs where match = 1 and open = 1 and dupe_of is null "
                         "order by first_seen desc, id limit ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
+
+
+# ---- schedule and the Jobs window ----
+
+LAST_KEY = "job_scout_last"
+
+
+def _slot(t: datetime) -> tuple:
+    """Weekdays 07:00-20:59 ET: each clock hour. Otherwise: 3-hour blocks (00, 03, 06, ...)."""
+    t = t.astimezone(ET)
+    if t.weekday() < 5 and 7 <= t.hour <= 20:
+        return (t.date(), t.hour)
+    return (t.date(), t.hour // 3 * 3)
+
+
+def due(now: datetime, last_run: str | None) -> bool:
+    if not last_run:
+        return True
+    try:
+        last = datetime.fromisoformat(last_run)
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return _slot(now) != _slot(last)
+
+
+def last_run(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("select value from settings where key = ?", (LAST_KEY,)).fetchone()
+    return row[0] if row else None
+
+
+def mark_run(conn: sqlite3.Connection, now: datetime) -> None:
+    conn.execute("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value",
+                 (LAST_KEY, now.astimezone(timezone.utc).isoformat(timespec="seconds")))
+
+
+def _seen(s: str | None) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(s))
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def jobs_window(rows: list[dict], now: datetime, province: str = "", status: dict | None = None) -> dict:
+    items = []
+    for r in rows:
+        seen = _seen(r.get("first_seen"))
+        if seen and now - seen < timedelta(hours=24):
+            when = "new"
+        elif seen:
+            et = seen.astimezone(ET)
+            when = f"{et:%b} {et.day}"
+        else:
+            when = ""
+        where = r.get("location") or "location not given"
+        if r.get("place") == "location unclear":
+            where += " (location unclear)"
+        said = (r.get("term_said") or "")[:60]
+        term = "term not stated" if r.get("term") in (None, "", "not stated") else (
+            f"{r['term']} ({said})" if said else r["term"])
+        items.append({"when": when, "title": f"{r.get('company')} · {r.get('title')}",
+                      "detail": " · ".join([where, term, r.get("source") or ""]), "url": r.get("url") or ""})
+    win = {"title": "Jobs · data engineering", "size": "medium",
+           "subtitle": (f"{len(rows)} open" + (f" in {province}" if province else "")) if rows else "No open matches yet",
+           "panels": [{"type": "items", "items": items}] if items else [{"type": "text", "text": "Nothing yet."}]}
+    if status and status.get("at"):
+        at = _seen(status["at"]).astimezone(ET)
+        failed = len(status.get("errors") or {})
+        win["note"] = f"last scan {at:%H:%M} ET" + (f" · {failed} feed{'s' if failed != 1 else ''} failed" if failed else "")
+    return win

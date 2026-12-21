@@ -102,7 +102,7 @@ def test_quiet_day_says_nothing(tmp_path, monkeypatch):
 
 def test_heads_up_watcher_speaks_once(tmp_path, monkeypatch):
     ctx, said, sent = ctx_with_events(tmp_path, monkeypatch, news.red_folder(FEED, "2026-11-25"))
-    _, [watch] = routines.make_routines(ctx)
+    _, (watch, *_) = routines.make_routines(ctx)
     now = datetime(2026, 11, 25, 8, 21, tzinfo=ET)
     asyncio.run(watch(now))
     asyncio.run(watch(now))
@@ -113,6 +113,6 @@ def test_heads_up_watcher_speaks_once(tmp_path, monkeypatch):
 @pytest.mark.parametrize("when", [datetime(2026, 11, 26, 8, 21, tzinfo=ET), datetime(2026, 11, 25, 6, 30, tzinfo=ET)])
 def test_watcher_quiet_on_holidays_and_early(tmp_path, monkeypatch, when):
     ctx, said, _ = ctx_with_events(tmp_path, monkeypatch, news.red_folder(FEED, "2026-11-25"))
-    _, [watch] = routines.make_routines(ctx)
+    _, (watch, *_) = routines.make_routines(ctx)
     asyncio.run(watch(when))
     assert said == []

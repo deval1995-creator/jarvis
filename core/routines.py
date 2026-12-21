@@ -6,6 +6,9 @@ Pre-market, every NYSE market day (ET):
   09:27              QQQ zones on Main's QQQ chart, then the nearest levels and the
                      releases still to come, spoken
 Speaking needs the voice to be connected (mic on); otherwise it's the HUD and pop-ups.
+
+Job Scout (core/jobs.py), only when the local jobs.json exists: a background scan every hour on
+weekdays 07:00-20:00 ET, else every 3 hours; new matches give a silent pop-up and the Jobs window.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 
-from core import db, news, tradingview
+from core import db, jobs, news, tradingview
 from core.scheduler import ET, Routine, is_market_day
 
 log = logging.getLogger(__name__)
@@ -140,6 +143,61 @@ def make_routines(ctx: RoutineContext) -> tuple[list[Routine], list]:
             alerted += [e["id"] for e in group]
             _alerted_save(day, alerted)
 
+    # ---- job scout: a background scan when due (never spoken), and a run-now routine ----
+    scout = {"window": None}
+
+    def _job_text(new: list[dict]) -> str:
+        names = list(dict.fromkeys(r["company"] for r in new))
+        n = len(new)
+        return (f"{n} new data engineering job{'s' if n != 1 else ''}: " + ", ".join(names[:3])
+                + ("…" if len(names) > 3 else ""))
+
+    async def _show_jobs(now: datetime, settings: dict) -> None:
+        if ctx.board is None:
+            return
+        win = jobs.jobs_window(jobs.matches(ctx.conn), now, province=settings.get("province", ""),
+                               status=jobs.status(ctx.conn))
+        if scout["window"]:
+            win["replace"] = scout["window"]
+        scout["window"] = (await ctx.board.show(win)).get("id")
+
+    async def _scan(now: datetime, settings: dict, always_show: bool) -> dict:
+        jobs.mark_run(ctx.conn, now)  # before the scan, so a restart mid-scan doesn't run it twice
+        result = await jobs.scan(ctx.conn, settings, now, get_json=jobs.get_json, get_text=jobs.get_text)
+        if result["new"]:
+            await ctx.announce("New jobs", _job_text(result["new"]), speak=False)
+        if result["new"] or always_show:
+            await _show_jobs(now, settings)
+        return result
+
+    async def job_scout_watcher(now: datetime) -> None:
+        running = job_scout_watcher.task
+        if ctx.conn is None or (running is not None and not running.done()):
+            return
+        settings = jobs.load_settings()
+        if settings is None or not jobs.due(now, jobs.last_run(ctx.conn)):
+            return
+        jobs.mark_run(ctx.conn, now)
+        # in the background: a scan reads ~45 feeds and must not hold up the scheduler's tick
+        job_scout_watcher.task = asyncio.create_task(_scan(now, settings, always_show=False))
+
+    job_scout_watcher.task = None
+
+    async def job_scout() -> dict:
+        running = job_scout_watcher.task
+        if running is not None and not running.done():
+            result = await running  # a scan already under way: use it rather than start another
+            settings = jobs.load_settings() or {}
+            await _show_jobs(datetime.now(ET), settings)
+        else:
+            settings = jobs.load_settings()
+            if settings is None:
+                return {"summary": f"No job settings: add {jobs.settings_path()} to turn the Job Scout on."}
+            result = await _scan(datetime.now(ET), settings, always_show=True)
+        failed = f", {len(result['errors'])} feed(s) failed" if result["errors"] else ""
+        return {"summary": f"{result['matches']} open matches, {len(result['new'])} new{failed}",
+                "errors": result["errors"]}
+
     routines = [
         Routine(name="premarket_news", title="Red-folder news brief", at="08:00", days="market",
                 catch_up_minutes=55, retries=4, retry_minutes=5, run=premarket_news,
@@ -149,5 +207,9 @@ def make_routines(ctx: RoutineContext) -> tuple[list[Routine], list]:
                 catch_up_minutes=60, retries=2, retry_minutes=3, run=premarket_zones,
                 description="Fresh QQQ 15-min zones on Main's QQQ chart, then the nearest levels and the releases "
                             "still to come, spoken."),
+        Routine(name="job_scout", title="Job scout", at="07:00", days="daily", catch_up_minutes=0,
+                run=job_scout,
+                description="Data engineering internships and co-ops from the public job boards, in the Jobs "
+                            "window; never spoken. Also scans hourly on weekdays 07:00-20:00 ET, else every 3 h."),
     ]
-    return routines, [heads_up_watcher]
+    return routines, [heads_up_watcher, job_scout_watcher]

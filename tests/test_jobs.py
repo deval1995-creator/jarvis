@@ -146,3 +146,41 @@ def test_load_settings(tmp_path):
 def test_settings_path_follows_the_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_DATA_DIR", str(tmp_path))
     assert jobs.settings_path() == tmp_path / "jobs.json"
+
+
+from core.scheduler import ET  # noqa: E402
+
+
+@pytest.mark.parametrize("now, last, want", [
+    (datetime(2026, 12, 21, 7, 5, tzinfo=ET), "2026-12-21T06:59:00-05:00", True),     # Mon: first hourly slot
+    (datetime(2026, 12, 21, 7, 40, tzinfo=ET), "2026-12-21T07:05:00-05:00", False),   # same hour
+    (datetime(2026, 12, 19, 10, 0, tzinfo=ET), "2026-12-19T08:30:00-05:00", True),    # Sat: new 3-h block (09:00)
+    (datetime(2026, 12, 19, 10, 0, tzinfo=ET), "2026-12-19T09:10:00-05:00", False),   # Sat: same block
+    (datetime(2026, 12, 21, 21, 30, tzinfo=ET), "2026-12-21T20:05:00-05:00", True),   # Mon evening: 3-h blocks
+    (datetime(2026, 12, 21, 21, 30, tzinfo=ET), None, True),
+    (datetime(2026, 12, 21, 12, 30, tzinfo=ET), "2026-12-21T17:10:00+00:00", False),  # stored in UTC, same ET hour
+])
+def test_due(now, last, want):
+    assert jobs.due(now, last) is want
+
+
+def test_jobs_window():
+    now = datetime(2026, 12, 20, 15, 0, tzinfo=timezone.utc)
+    rows = [
+        {"company": "Lyft", "title": "Data Engineer Intern", "location": "Toronto, ON", "source": "greenhouse",
+         "url": "https://x.test/1", "term": "Summer 2027", "term_said": "listed: Summer 2027", "place": "Ontario",
+         "first_seen": "2026-12-20T09:00:00+00:00"},
+        {"company": "e-STORAGE", "title": "Data Engineering Intern", "location": "Remote", "source": "simplify",
+         "url": "https://x.test/2", "term": "not stated", "term_said": "", "place": "location unclear",
+         "first_seen": "2026-12-11T14:00:00+00:00"},
+    ]
+    win = jobs.jobs_window(rows, now, province="Ontario", status={"at": "2026-12-20T14:55:00+00:00", "errors": {"lever:x": "boom"}})
+    assert (win["title"], win["subtitle"]) == ("Jobs · data engineering", "2 open in Ontario")
+    assert win["panels"][0]["items"] == [
+        {"when": "new", "title": "Lyft · Data Engineer Intern",
+         "detail": "Toronto, ON · Summer 2027 (listed: Summer 2027) · greenhouse", "url": "https://x.test/1"},
+        {"when": "Dec 11", "title": "e-STORAGE · Data Engineering Intern",
+         "detail": "Remote (location unclear) · term not stated · simplify", "url": "https://x.test/2"},
+    ]
+    assert win["note"] == "last scan 09:55 ET · 1 feed failed"
+    assert jobs.jobs_window([], now)["subtitle"] == "No open matches yet"

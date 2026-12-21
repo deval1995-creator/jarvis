@@ -1,0 +1,9 @@
+{"jobs": [
+  {"id": 101, "title": "Data Engineer Intern (Summer 2027)", "company_name": "Lyft",
+   "location": {"name": "Toronto, ON"}, "absolute_url": "https://www.lyft.com/careers/101",
+   "first_published": "2026-12-08T14:00:00-05:00", "updated_at": "2026-12-09T10:00:00-05:00",
+   "content": "&lt;p&gt;Join us for &lt;strong&gt;Summer&amp;nbsp;2027&lt;/strong&gt;.&lt;/p&gt;"},
+  {"id": 102, "title": "Senior Data Engineer", "company_name": "Lyft",
+   "location": {"name": "Toronto, ON"}, "absolute_url": "https://www.lyft.com/careers/102",
+   "updated_at": "2026-12-01T10:00:00Z", "content": "&lt;p&gt;Senior role&lt;/p&gt;"}
+]}

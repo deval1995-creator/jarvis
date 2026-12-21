@@ -61,7 +61,6 @@ def test_the_term_says_where_it_came_from():
     assert "May 10 to August 13, 2027" in got["said"]
 
 
-@pytest.mark.xfail(strict=True, reason="html_text arrives in Task 2")
 def test_read_term_from_escaped_html():
     from core.jobs_sources import html_text
     got = read_term("Data Engineer Intern", html_text("&lt;p&gt;Summer&amp;nbsp;2027&lt;/p&gt;"), [], RULES)

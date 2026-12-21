@@ -1,0 +1,8 @@
+[
+  {"id": "s-1", "company_name": "Lyft", "title": "Data Engineer Intern", "locations": ["Toronto, ON"],
+   "url": "https://www.lyft.com/careers/101", "terms": ["Summer 2027"], "active": true, "is_visible": true, "date_posted": 1765000000},
+  {"id": "s-2", "company_name": "Shopify", "title": "Data Engineering", "locations": ["Remote in Canada"],
+   "url": "https://shopify.com/careers/9", "terms": ["Summer 2027"], "active": false, "is_visible": true, "date_posted": 1765000000},
+  {"id": "s-3", "company_name": "Hidden Co", "title": "Data Engineer Intern", "locations": ["Toronto, ON"],
+   "url": "https://hidden.example/1", "terms": [], "active": true, "is_visible": false, "date_posted": 1765000000}
+]

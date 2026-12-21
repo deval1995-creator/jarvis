@@ -106,9 +106,10 @@ class Rules:
         self._desc_codes = re.compile(rf",\s*({'|'.join(other_codes)})\b")  # capitals only in prose
 
 
-def title_ok(title: str, r: Rules) -> bool:
+def title_ok(title: str, r: Rules, internship: bool = False) -> bool:
+    """The title names a wanted role, isn't senior, and says intern/co-op (unless the feed lists only internships)."""
     t = title or ""
-    return bool(r._include and r._include.search(t) and r._roles and r._roles.search(t)
+    return bool((internship or (r._include and r._include.search(t))) and r._roles and r._roles.search(t)
                 and not (r._exclude and r._exclude.search(t)))
 
 
@@ -207,7 +208,7 @@ def judge(job: dict, r: Rules, now: datetime) -> dict:
     loc = read_location(job.get("location"), job.get("description"), r)
     term = read_term(job.get("title") or "", job.get("description"), job.get("terms"), r)
     posted = _when(job.get("posted_at"))
-    if not title_ok(job.get("title") or "", r):
+    if not title_ok(job.get("title") or "", r, bool(job.get("internship"))):
         why = "not data engineering"
     elif not job.get("open"):
         why = "closed"

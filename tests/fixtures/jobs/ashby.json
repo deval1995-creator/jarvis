@@ -1,0 +1,7 @@
+{"jobs": [
+  {"id": "x9", "title": "Data Engineering Intern", "location": "Toronto", "secondaryLocations": [{"location": "Remote - Canada"}],
+   "jobUrl": "https://jobs.ashbyhq.com/cohere/x9", "publishedAt": "2026-12-10T12:00:00.000+00:00", "isListed": true,
+   "descriptionPlain": "A 4 month internship starting May 2027."},
+  {"id": "x10", "title": "Staff Engineer", "location": "Toronto", "jobUrl": "https://jobs.ashbyhq.com/cohere/x10",
+   "publishedAt": "2026-12-10T12:00:00.000+00:00", "isListed": true, "descriptionPlain": "Staff."}
+]}

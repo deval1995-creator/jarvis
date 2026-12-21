@@ -106,3 +106,12 @@ def test_get_json_reads_a_large_feed_whole(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: Resp(body))
     assert len(jobs_sources.get_json("https://example.test/big.json")) == 12000
+
+
+def test_only_web_pages_are_fetched():
+    import pytest as _pytest
+
+    from core import jobs_sources
+    for url in ("file:///C:/Windows/win.ini", "ftp://x.test/a", ""):
+        with _pytest.raises(ValueError):
+            jobs_sources.get_text(url)

@@ -78,10 +78,20 @@ def test_a_scan_with_nothing_new_is_silent(tmp_path, monkeypatch):
 def test_run_now_always_shows_the_window(tmp_path, monkeypatch):
     ctx, rs, _, sent, _ = make(tmp_path, monkeypatch)
     r = rs["job_scout"]
-    assert (r.at, r.days, r.catch_up_minutes) == ("07:00", "daily", 0)
+    assert (r.at, r.days, r.catch_up_minutes) == ("07:00", "daily", 50)
     first = asyncio.run(r.run())
     assert first["summary"] == "3 open matches, 3 new"
     again = asyncio.run(r.run())
     assert again["summary"] == "3 open matches, 0 new"
     assert len(ctx.board.shown) == 2
     assert len([e for e in sent if e["title"] == "New jobs"]) == 1
+
+
+def test_pop_ups_wait_until_the_market_closes(tmp_path, monkeypatch):
+    ctx, _, watch, sent, said = make(tmp_path, monkeypatch)
+    asyncio.run(tick(watch, datetime(2026, 12, 21, 10, 5, tzinfo=ET)))  # Monday, market open
+    assert sent == [] and ctx.board.shown == []
+    watch.task = None
+    asyncio.run(tick(watch, datetime(2026, 12, 21, 16, 5, tzinfo=ET)))  # after the close
+    assert len(sent) == 1 and sent[0]["text"].startswith("3 new data engineering jobs: ")
+    assert len(ctx.board.shown) == 1 and said == []

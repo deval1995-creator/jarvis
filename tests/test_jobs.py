@@ -184,3 +184,59 @@ def test_jobs_window():
     ]
     assert win["note"] == "last scan 09:55 ET · 1 feed failed"
     assert jobs.jobs_window([], now)["subtitle"] == "No open matches yet"
+
+
+# ---- final-review fixes ----
+
+def _listing(n, start=0, title="Data Engineer Intern", terms=("Summer 2027",)):
+    return [{"id": f"r{i}", "company_name": f"Co {i:05d}", "title": title, "locations": ["Toronto, ON"],
+             "url": f"https://x.test/r{i}", "terms": list(terms), "active": True, "date_posted": 1797033600}
+            for i in range(start, start + n)]
+
+
+def test_a_big_scan_stores_only_wanted_roles_and_is_quick(conn):
+    import time
+    listing = _listing(3000) + _listing(3000, start=3000, title="Software Engineer Intern")
+    settings = {**RULE_SETTINGS, "sources": {"simplify": {"url": "https://example.test/listings.json"}}}
+    t = time.perf_counter()
+    got = asyncio.run(jobs.scan(conn, settings, NOW, get_json=lambda url: listing, get_text=no_text))
+    assert time.perf_counter() - t < 4  # the scan's database work runs on the Core's event loop
+    assert conn.execute("select count(*) from jobs").fetchone()[0] == 3000
+    assert got["matches"] == 3000
+
+
+def _greenhouse(*postings):
+    return {"jobs": [{"id": i, "title": t, "company_name": "Lyft", "location": {"name": "Toronto, ON"},
+                      "absolute_url": f"https://x.test/gh{i}", "first_published": "2026-12-12T10:00:00Z",
+                      "content": ""} for i, t in postings]}
+
+
+def test_dedupe_keeps_different_terms_apart(conn):
+    body = _greenhouse((1, "Data Engineer Co-op (Winter 2027)"), (2, "Data Engineer Co-op (Summer 2027)"))
+    settings = {**RULE_SETTINGS, "sources": {"greenhouse": ["lyft"]}}
+    got = asyncio.run(jobs.scan(conn, settings, NOW, get_json=lambda url: body, get_text=no_text))
+    assert [r["id"] for r in got["new"]] == ["greenhouse:lyft:2"]
+
+
+def test_a_copy_is_not_announced_again_when_the_other_copy_closes(conn):
+    settings = {**RULE_SETTINGS, "sources": {"greenhouse": ["lyft"], "simplify": {"url": "https://example.test/listings.json"}}}
+    listing = [{"id": "s1", "company_name": "Lyft", "title": "Data Engineer Intern", "locations": ["Toronto, ON"],
+                "url": "https://x.test/s1", "terms": ["Summer 2027"], "active": True, "date_posted": 1797033600}]
+    board = _greenhouse((1, "Data Engineer Intern (Summer 2027)"))
+    get = lambda body: (lambda url: body if "greenhouse" in url else listing)  # noqa: E731
+    first = asyncio.run(jobs.scan(conn, settings, NOW, get_json=get(board), get_text=no_text))
+    assert [r["id"] for r in first["new"]] == ["greenhouse:lyft:1"]
+    closed = asyncio.run(jobs.scan(conn, settings, NOW, get_json=get({"jobs": []}), get_text=no_text))
+    assert closed["new"] == [] and closed["matches"] == 1  # the list's copy now stands in, already announced
+
+
+def test_a_board_copy_found_later_is_not_announced_again(conn):
+    settings = {**RULE_SETTINGS, "sources": {"greenhouse": ["lyft"], "simplify": {"url": "https://example.test/listings.json"}}}
+    listing = [{"id": "s1", "company_name": "Lyft", "title": "Data Engineer Intern", "locations": ["Toronto, ON"],
+                "url": "https://x.test/s1", "terms": ["Summer 2027"], "active": True, "date_posted": 1797033600}]
+    get = lambda body: (lambda url: body if "greenhouse" in url else listing)  # noqa: E731
+    first = asyncio.run(jobs.scan(conn, settings, NOW, get_json=get({"jobs": []}), get_text=no_text))
+    assert [r["id"] for r in first["new"]] == ["simplify:s1"]
+    later = asyncio.run(jobs.scan(conn, settings, NOW, get_json=get(_greenhouse((1, "Data Engineer Intern"))),
+                                  get_text=no_text))
+    assert later["new"] == []

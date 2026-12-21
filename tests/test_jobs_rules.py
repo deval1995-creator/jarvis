@@ -141,3 +141,12 @@ def test_judge_names_the_failing_rule():
     assert judge(_job(location="Seattle, WA"), RULES, NOW)["why"] == "not in Ontario"
     got = judge(_job(description="Winter Term: January 4 - April 30, 2027"), RULES, NOW)
     assert (got["match"], got["why"]) == (False, "term Winter 2027")
+
+
+@pytest.mark.parametrize("location, keep", [
+    ("New York, NY, on-site", False),   # "on" in prose isn't the province code
+    ("Toronto, CA", True),              # CA after a non-shared Ontario city means Canada
+    ("Hamilton, CA", False),            # a shared name with CA is California's
+])
+def test_codes_are_capitals(location, keep):
+    assert read_location(location, None, RULES)["keep"] is keep

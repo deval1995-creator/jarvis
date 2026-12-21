@@ -87,13 +87,14 @@ class Rules:
         self._roles = words(self.roles, plural=True)
         code = self.province_code.upper()
         here = [self.province.lower()] if self.province else []
-        self._here = re.compile(
-            r"|".join([rf"\b{re.escape(p)}\b" for p in here] + ([rf",\s*{code}\b"] if code else [])) or r"(?!)", re.I)
+        # codes are matched in capitals only: "New York, NY, on-site" is not Ontario
+        self._here = re.compile(r"|".join([rf"\b{re.escape(p)}\b" for p in here]) or r"(?!)", re.I)
+        self._here_code = re.compile(rf",\s*{code}\b") if code else None
         other_codes = [c for c in list(PROVINCES) + STATES if c != code]
         other_names = [n for c, n in PROVINCES.items() if c != code] + ["québec"]
+        self._out_code = re.compile(rf",\s*({'|'.join(other_codes)})\b")
         self._out = re.compile(
-            rf",\s*({'|'.join(other_codes)})\b|(^|[^a-z0-9])({'|'.join(re.escape(n) for n in other_names + COUNTRIES)})([^a-z0-9]|$)",
-            re.I)
+            rf"(^|[^a-z0-9])({'|'.join(re.escape(n) for n in other_names + COUNTRIES)})([^a-z0-9]|$)", re.I)
         self._country = words([self.country]) if self.country else None
         self._cities = words(self.cities)
         self._shared = words(self.shared_cities)
@@ -154,9 +155,12 @@ def place(part: str, r: Rules) -> str:
     p = (part or "").strip()
     if not p or VAGUE.match(p):
         return "unclear"
-    if r._here.search(p):
+    own = r._cities.search(p) if r._cities else None
+    if own and not (r._shared and r._shared.fullmatch(own.group(2))) and r.country:
+        p = re.sub(r",\s*CA\b", f", {r.country}", p)  # "Toronto, CA": the country, not California
+    if r._here.search(p) or (r._here_code and r._here_code.search(p)):
         return "in"
-    if r._out.search(p):
+    if r._out_code.search(p) or r._out.search(p):
         return "out"
     in_country = bool(r._country and r._country.search(p))
     if re.search(r"\bremote\b", p, re.I):

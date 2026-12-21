@@ -145,6 +145,8 @@ def feeds(sources: dict) -> list[dict]:
 
 
 def _get(url: str, timeout: float) -> bytes:
+    if not str(url or "").lower().startswith(("https://", "http://")):
+        raise ValueError(f"not a web address: {str(url)[:80]!r}")  # never file:, ftp: ... from a feed
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
     with urllib.request.urlopen(req, timeout=min(timeout, 30)) as resp:  # noqa: S310 (https feeds from settings)
         if resp.status != 200:

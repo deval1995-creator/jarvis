@@ -161,9 +161,17 @@ def make_routines(ctx: RoutineContext) -> tuple[list[Routine], list]:
             win["replace"] = scout["window"]
         scout["window"] = (await ctx.board.show(win)).get("id")
 
+    def _market_open(now: datetime) -> bool:
+        t = now.astimezone(ET)
+        return is_market_day(t.date()) and "09:30" <= t.strftime("%H:%M") < "16:00"
+
     async def _scan(now: datetime, settings: dict, always_show: bool) -> dict:
         jobs.mark_run(ctx.conn, now)  # before the scan, so a restart mid-scan doesn't run it twice
-        result = await jobs.scan(ctx.conn, settings, now, get_json=jobs.get_json, get_text=jobs.get_text)
+        quiet = not always_show and _market_open(now)  # never interrupt trading: new jobs wait for the close
+        result = await jobs.scan(ctx.conn, settings, now, get_json=jobs.get_json, get_text=jobs.get_text,
+                                 notify=not quiet)
+        if quiet:
+            return result
         if result["new"]:
             await ctx.announce("New jobs", _job_text(result["new"]), speak=False)
         if result["new"] or always_show:
@@ -207,9 +215,10 @@ def make_routines(ctx: RoutineContext) -> tuple[list[Routine], list]:
                 catch_up_minutes=60, retries=2, retry_minutes=3, run=premarket_zones,
                 description="Fresh QQQ 15-min zones on Main's QQQ chart, then the nearest levels and the releases "
                             "still to come, spoken."),
-        Routine(name="job_scout", title="Job scout", at="07:00", days="daily", catch_up_minutes=0,
+        Routine(name="job_scout", title="Job scout", at="07:00", days="daily", catch_up_minutes=50,
                 run=job_scout,
                 description="Data engineering internships and co-ops from the public job boards, in the Jobs "
-                            "window; never spoken. Also scans hourly on weekdays 07:00-20:00 ET, else every 3 h."),
+                            "window; never spoken, and held until the close during market hours. Also scans hourly on weekdays "
+                            "07:00-20:00 ET, else every 3 h."),
     ]
     return routines, [heads_up_watcher, job_scout_watcher]

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 INTERNISH = re.compile(r"(^|[^a-z0-9])(intern|internship|interns|co-?op|co op|work term|student)([^a-z0-9]|$)", re.I)
 USER_AGENT = "jarvis-job-scout/1"
 MAX_TEXT = 20000
+MAX_BYTES = 80_000_000  # the biggest feeds (Greenhouse with content, the SimplifyJobs list) run to tens of MB
 
 
 def html_text(s: str | None) -> str | None:
@@ -148,7 +149,7 @@ def _get(url: str, timeout: float) -> bytes:
     with urllib.request.urlopen(req, timeout=min(timeout, 30)) as resp:  # noqa: S310 (https feeds from settings)
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}")
-        return resp.read(8_000_000)
+        return resp.read(MAX_BYTES)
 
 
 def get_json(url: str, timeout: float = 30) -> object:

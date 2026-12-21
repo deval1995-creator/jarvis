@@ -84,3 +84,25 @@ def test_feeds_boards_first_then_simplify():
 
 def test_feeds_skips_a_disabled_simplify():
     assert feeds({"simplify": {"enabled": False, "url": "https://x"}}) == []
+
+
+def test_get_json_reads_a_large_feed_whole(monkeypatch):
+    # Real feeds run past 8 MB (Greenhouse with content, the SimplifyJobs list); a cut-off body won't parse.
+    import io
+    import urllib.request
+
+    from core import jobs_sources
+
+    body = json.dumps([{"id": i, "pad": "x" * 1000} for i in range(12000)]).encode()  # ~12 MB
+
+    class Resp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: Resp(body))
+    assert len(jobs_sources.get_json("https://example.test/big.json")) == 12000

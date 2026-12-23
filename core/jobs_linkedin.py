@@ -1,4 +1,4 @@
-"""The Job Scout's LinkedIn source: search only, through the LinkedIn MCP server and Deval's saved session.
+"""The Job Scout's LinkedIn source: search only, through the LinkedIn MCP server and the saved LinkedIn session.
 
 It never applies, messages, connects or saves: guarded() lets through only the search and the job details.
 Volume stays human-sized: one search a window (two windows a day), one page, and a small daily budget of

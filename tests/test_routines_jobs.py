@@ -95,3 +95,28 @@ def test_pop_ups_wait_until_the_market_closes(tmp_path, monkeypatch):
     asyncio.run(tick(watch, datetime(2026, 12, 21, 16, 5, tzinfo=ET)))  # after the close
     assert len(sent) == 1 and sent[0]["text"].startswith("3 new data engineering jobs: ")
     assert len(ctx.board.shown) == 1 and said == []
+
+
+def test_the_watcher_runs_workday_and_linkedin_in_their_windows(tmp_path, monkeypatch):
+    windows = [["07:30", "09:00"], ["16:30", "18:00"]]
+    settings = {**SETTINGS, "workday": {"boards": [], "windows": windows},
+                "linkedin": {"searches": ["a", "b"], "windows": windows, "weekdays_only": True}}
+    ctx, _, watch, _, _ = make(tmp_path, monkeypatch, settings=settings)
+    calls = []
+
+    async def scan(conn, s, now, **kw):
+        calls.append((now.strftime("%H:%M"), tuple(kw.get("kinds")), kw.get("slow_index")))
+        return {"new": [], "errors": {}, "matches": 0}
+
+    monkeypatch.setattr(jobs, "scan", scan)
+    day = datetime(2026, 12, 21, 7, 0, tzinfo=ET)  # Monday
+    asyncio.run(tick(watch, day))  # the hourly scan; neither window is open yet
+    starts = {jobs.slow_start(day, k, i, w) for k in ("workday", "linkedin") for i, w in enumerate(windows)}
+    for t in sorted(starts):
+        asyncio.run(tick(watch, t))
+        asyncio.run(tick(watch, t + jobs.timedelta(minutes=1)))  # once per window
+    kinds = [k for _, k, _ in calls]
+    assert kinds[0] == ("boards",)
+    assert sum("workday" in k for k in kinds) == 2 and sum("linkedin" in k for k in kinds) == 2
+    li = [i for _, k, i in calls if "linkedin" in k]
+    assert li[-1] == 1  # the afternoon window uses the second search

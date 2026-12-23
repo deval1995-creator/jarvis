@@ -1,0 +1,32 @@
+{
+ "url": "https://www.linkedin.com/jobs/search/?keywords=x",
+ "sections": {
+  "search_results": "3 results\n\nOntario, Canada\n\nHow promoted jobs are ranked\n\n \u00b7 \n\nHow AI search works\n\nSelected, Data Engineering Co-op - Summer 2027 (Verified job)\nData Engineering Co-op - Summer 2027 \n\nNorthwind Bank\n\nToronto, ON (Hybrid)\n\n1 company alumni works here\n\nPosted 58 minutes ago\n58 minutes ago\n\n \u00b7 \n\nBe an early applicant\n\nData Analyst Intern \n\nContoso Foods\n\nEtobicoke, ON\n\n20 CAD/hr\n\nPosted 2 days ago\n2 days ago\n\nWe found more results related to your search that may not be exact matches, but could still be a great fit.\n\nETL Developer Intern (8 months) \n\nFabrikam\n\nVancouver, BC\n\n2 connections work here\n\nPosted 1 week ago\n1 week ago\n\nAre these results helpful?\n\nYour feedback helps us improve search results.\n\n1\n2\nNext"
+ },
+ "job_ids": [
+  "4000000001",
+  "4000000002",
+  "4000000003"
+ ],
+ "references": {
+  "search_results": [
+   {
+    "kind": "job",
+    "url": "/jobs/view/4000000001/",
+    "text": "Is this information helpful? No, this information is not helpful"
+   },
+   {
+    "kind": "job",
+    "url": "/jobs/view/4000000002/"
+   },
+   {
+    "kind": "job",
+    "url": "/jobs/view/4000000003/"
+   }
+  ]
+ },
+ "pagination": {
+  "pages_fetched": 1,
+  "next_offset": 25
+ }
+}

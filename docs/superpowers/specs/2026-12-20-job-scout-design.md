@@ -13,7 +13,7 @@ Deval is looking for a data engineering internship or co-op for the program's wo
 ## Non-goals (for this step)
 
 - Ranking against the resume, and applying (later steps).
-- LinkedIn search (needs Deval's LinkedIn session; a separate step once the boards work).
+- LinkedIn search: added later, see "Added sources" below.
 - Retiring or changing the old desk. It stays as it is (stopped). My call: it is not touched, so nothing relied on breaks; it can be retired it later.
 
 ## Anti-goals
@@ -78,3 +78,40 @@ Not filtered on, for now: AWS. Deval's choice: first see what the six roles find
 ## Left to the builder
 
 The exact layout of `jobs.json`, the module split, and the fetch library (the Core already uses `urllib`); the wording of the window and the pop-up, within the above.
+
+## Added sources: Workday and LinkedIn (2026-12-23)
+
+The public boards and the SimplifyJobs list are mostly US jobs, and on their own they find about two
+Ontario matches. Most Canadian employers post on their own Workday sites or on LinkedIn, so the Scout
+reads both. Both feed the same store, rules, duplicate finder and Jobs tab.
+
+**Workday** (`core/jobs_workday.py`): each employer's public job list, no login. For each role word,
+the list is searched (`POST /wday/cxs/{tenant}/{site}/jobs`, 20 a page, up to 3 pages). Each posting
+whose title passes is then read for its description, places and date. Workday turns away requests
+that don't name its own career page, so each request sends Origin and Referer, an honest User-Agent,
+and a pause (6 s by default). A reply in the wrong shape raises, so that employer's stored postings
+stay open.
+
+**LinkedIn** (`core/jobs_linkedin.py`): search only. It uses the LinkedIn MCP server over stdio with
+the saved session, and only `search_jobs` and `get_job_details` get through (`guarded`).
+- **Each window:** one search with that window's words, one page. A posting's details are read
+  only when its term or place is still open, within a daily budget (8 by default).
+- **Login wall:** if LinkedIn asks for a login or a security check, it stops for the day and the
+  Jobs tab shows why.
+- **Closing:** a search shows only one page, so LinkedIn rows are never closed by a scan. They close
+  once they haven't been seen for 14 days.
+
+**When:** both run once in each of two windows a day, 07:30–09:00 and 16:30–18:00 ET, outside market
+hours, so the PC isn't loaded mid-trade. The run time inside a window changes from day to day. A
+missed window isn't made up. LinkedIn runs on weekdays only, Workday every day. Pressing Run reads
+the boards only.
+
+**Settings** (local `jobs.json`; the values here are examples):
+
+```json
+"workday": {"boards": [{"tenant": "example", "wd": "wd3", "site": "Careers", "company": "Example Bank"}],
+            "search": ["data engineer", "ETL"], "pause_seconds": 6},
+"linkedin": {"searches": ["data engineer intern", "data engineering co-op"], "location": "Ontario, Canada",
+             "date_posted": "past_week", "weekdays_only": true, "details_per_day": 8,
+             "command": ["uvx", "mcp-server-linkedin==4.29.0", "--transport", "stdio"]}
+```

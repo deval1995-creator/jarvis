@@ -240,3 +240,136 @@ def test_a_board_copy_found_later_is_not_announced_again(conn):
     later = asyncio.run(jobs.scan(conn, settings, NOW, get_json=get(_greenhouse((1, "Data Engineer Intern"))),
                                   get_text=no_text))
     assert later["new"] == []
+
+
+# ---------- the slow sources: Workday and LinkedIn, at most once per window ----------
+ET_ = jobs.ET
+WINDOWS = [["07:30", "09:00"], ["16:30", "18:00"]]
+
+
+def _et(d, hm):
+    h, m = map(int, hm.split(":"))
+    return datetime(2026, 12, d, h, m, tzinfo=ET_)
+
+
+def test_slow_due_once_per_window_at_a_time_that_changes_daily(conn):
+    cfg = {"windows": WINDOWS, "weekdays_only": True}
+    start = jobs.slow_start(_et(21, "07:30"), "linkedin", 0, WINDOWS[0])  # Mon Dec 21
+    assert _et(21, "07:30") <= start < _et(21, "09:00")
+    before = start - jobs.timedelta(minutes=1)
+    assert jobs.slow_due(conn, "linkedin", before, cfg) is None
+    assert jobs.slow_due(conn, "linkedin", start, cfg) == 0
+    jobs.mark_slow(conn, "linkedin", start, 0)
+    assert jobs.slow_due(conn, "linkedin", start + jobs.timedelta(minutes=5), cfg) is None  # ran in this window
+    assert jobs.slow_due(conn, "linkedin", _et(21, "09:00"), cfg) is None  # window over: no catch-up
+    second = jobs.slow_start(_et(21, "16:30"), "linkedin", 1, WINDOWS[1])
+    assert jobs.slow_due(conn, "linkedin", second, cfg) == 1
+    assert jobs.slow_due(conn, "linkedin", _et(26, "08:59"), cfg) is None  # Saturday, weekdays only
+    assert jobs.slow_due(conn, "workday", _et(26, "08:59"), {"windows": WINDOWS}) == 0  # Workday runs every day
+
+
+def test_slow_start_differs_between_days():
+    starts = {jobs.slow_start(_et(d, "07:30"), "linkedin", 0, WINDOWS[0]).time() for d in range(14, 26)}
+    assert len(starts) > 3
+
+
+def test_slow_due_off_when_disabled_or_blocked_today(conn):
+    t = _et(21, "08:59")
+    assert jobs.slow_due(conn, "linkedin", t, {"windows": WINDOWS, "enabled": False}) is None
+    jobs.block_slow(conn, "linkedin", t, "LinkedIn wants a login")
+    assert jobs.slow_due(conn, "linkedin", t, {"windows": WINDOWS}) is None
+    assert jobs.slow_due(conn, "linkedin", _et(22, "08:59"), {"windows": WINDOWS}) == 0  # tomorrow it tries again
+
+
+def _wd_settings():
+    return {**RULE_SETTINGS, "sources": SOURCES,
+            "workday": {"boards": [{"tenant": "acme", "wd": "wd3", "site": "Careers", "company": "Acme Bank"}],
+                        "search": ["data engineer"], "pause_seconds": 0}}
+
+
+def test_scan_of_workday_only_leaves_the_boards_alone(conn):
+    asyncio.run(jobs.scan(conn, SETTINGS, NOW, get_json=fake_get_json(), get_text=no_text))
+    posts = []
+
+    def post_json(url, payload, headers=None):
+        posts.append(url)
+        return _body("workday_search.json")
+
+    def get_json(url, headers=None):
+        assert "myworkdayjobs" in url, url  # no board feed is read
+        return _body("workday_detail.json") if url.endswith("_R100") else {}
+
+    got = asyncio.run(jobs.scan(conn, _wd_settings(), NOW, get_json=get_json, get_text=no_text,
+                                kinds=("workday",), post_json=post_json))
+    assert got["errors"] == {} and len(posts) == 1
+    ids = {r["id"] for r in got["new"]}
+    assert "workday:acme:/job/Toronto-ON/Data-Engineer-Co-op_R100" in ids
+    # the boards' rows stay open though no board was read this time
+    assert conn.execute("select count(*) from jobs where source != 'workday' and open = 1").fetchone()[0] >= 3
+
+
+def test_scan_of_linkedin_uses_the_session_and_counts_details(conn):
+    settings = {**RULE_SETTINGS, "sources": {}, "linkedin": {"searches": ["data engineer intern"],
+                                                             "details_per_day": 8, "pause_seconds": [0, 0]}}
+    search = _body("linkedin_search.json")
+    search["sections"]["search_results"] = search["sections"]["search_results"].replace(" - Summer 2027", "")
+    calls = []
+
+    class Session:
+        async def __aenter__(self):
+            async def call(name, args):
+                calls.append(name)
+                return search if name == "search_jobs" else _body("linkedin_details.json")
+            return call
+
+        async def __aexit__(self, *a):
+            return False
+
+    got = asyncio.run(jobs.scan(conn, settings, NOW, get_json=no_text, get_text=no_text, kinds=("linkedin",),
+                                linkedin=lambda cfg: Session(), slow_index=0))
+    assert got["errors"] == {}
+    assert calls == ["search_jobs", "get_job_details"]
+    assert [r["id"] for r in got["new"]] == ["linkedin:4000000001"]
+    assert jobs.details_used(conn, NOW) == 1
+
+
+def test_a_linkedin_login_wall_blocks_it_for_the_day(conn):
+    from core.jobs_linkedin import Blocked
+    settings = {**RULE_SETTINGS, "sources": {}, "linkedin": {"searches": ["x"], "windows": WINDOWS}}
+
+    class Session:
+        async def __aenter__(self):
+            raise Blocked("LinkedIn wants a login")
+
+        async def __aexit__(self, *a):
+            return False
+
+    got = asyncio.run(jobs.scan(conn, settings, NOW, get_json=no_text, get_text=no_text, kinds=("linkedin",),
+                                linkedin=lambda cfg: Session(), slow_index=0))
+    assert "linkedin" in got["errors"] and "login" in got["errors"]["linkedin"]
+    assert jobs.slow_due(conn, "linkedin", NOW, settings["linkedin"]) is None
+
+
+def test_page_fetch_never_opens_linkedin_or_workday_pages(conn):
+    jobs.save_batch(conn, [_job("linkedin:1", description=None, url="https://www.linkedin.com/jobs/view/1/")],
+                    "linkedin:", "2026-12-20T15:00:00+00:00")
+    got = asyncio.run(jobs.scan(conn, {**RULE_SETTINGS, "sources": {}}, NOW, get_json=no_text, get_text=no_text))
+    assert got["errors"] == {}
+
+
+def test_a_slow_failure_stays_on_show_after_an_hourly_scan(conn):
+    from core.jobs_linkedin import Blocked
+    settings = {**RULE_SETTINGS, "sources": {}, "linkedin": {"searches": ["x"]}}
+
+    class Session:
+        async def __aenter__(self):
+            raise Blocked("LinkedIn wants a login")
+
+        async def __aexit__(self, *a):
+            return False
+
+    asyncio.run(jobs.scan(conn, settings, NOW, get_json=no_text, get_text=no_text, kinds=("linkedin",),
+                          linkedin=lambda cfg: Session()))
+    got = asyncio.run(jobs.scan(conn, settings, NOW, get_json=no_text, get_text=no_text))
+    assert got["errors"] == {}
+    assert "linkedin" in jobs.status(conn)["errors"]

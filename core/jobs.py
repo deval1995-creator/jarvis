@@ -6,6 +6,7 @@ does nothing. Rules are in core/jobs_rules.py, feeds in core/jobs_sources.py.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -14,8 +15,10 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from core import jobs_linkedin
 from core.jobs_rules import Rules, judge, title_ok
-from core.jobs_sources import feeds, get_json, get_text
+from core.jobs_sources import feeds, get_json, get_text, post_json
+from core.jobs_workday import read_workday
 from core.scheduler import ET
 
 log = logging.getLogger("jarvis.jobs")
@@ -64,8 +67,10 @@ class _tx:
         return False
 
 
-def save_batch(conn: sqlite3.Connection, jobs: list[dict], scope: str, now: str) -> list[str]:
-    """Upsert one feed's postings; that feed's postings no longer listed are marked closed."""
+def save_batch(conn: sqlite3.Connection, jobs: list[dict], scope: str | None, now: str) -> list[str]:
+    """Upsert one feed's postings; that feed's postings no longer listed are marked closed.
+
+    scope=None (LinkedIn: a search shows one page, not the whole list) closes nothing."""
     new = []
     with _tx(conn):
         for j in jobs:
@@ -85,8 +90,9 @@ def save_batch(conn: sqlite3.Connection, jobs: list[dict], scope: str, now: str)
                     f"update jobs set {', '.join(f'{k} = ?' for k in FIELDS)}, open = ?, last_seen = ? where id = ?",
                     (*[values[k] for k in FIELDS], values["open"], now, j["id"]))
         # this feed's rows not in this batch are no longer listed (no per-id parameters: the list is long)
-        conn.execute("update jobs set open = 0 where id like ? escape '\\' and open = 1 and last_seen != ?",
-                     (scope.replace("_", "\\_").replace("%", "\\%") + "%", now))
+        if scope is not None:
+            conn.execute("update jobs set open = 0 where id like ? escape '\\' and open = 1 and last_seen != ?",
+                         (scope.replace("_", "\\_").replace("%", "\\%") + "%", now))
     return new
 
 
@@ -154,16 +160,64 @@ def _judge_all(conn: sqlite3.Connection, r: Rules, now: datetime) -> None:
                                           v["place_said"], row["id"]))
 
 
+async def _read_slow(conn: sqlite3.Connection, settings: dict, kinds, rules: Rules, now: datetime, stamp: str,
+                     get_json, post_json, linkedin, slow_index: int, pause) -> dict[str, str]:
+    """Workday and LinkedIn, when the watcher says their window is due. Returns their errors."""
+    errors: dict[str, str] = {}
+    if "workday" in kinds:
+        wd = settings.get("workday") or {}
+        for board in wd.get("boards") or []:
+            name = f"workday:{board.get('tenant')}"
+            try:
+                found = await read_workday(board, wd.get("search") or WORKDAY_SEARCH, rules, now, post_json, get_json,
+                                           pause, float(wd.get("pause_seconds", 6)))
+                save_batch(conn, found, f"{name}:", stamp)
+            except Exception as e:  # one employer down never stops the others
+                errors[name] = f"{type(e).__name__}: {e}"[:200]
+                log.warning("job scout: %s failed: %s", name, errors[name])
+    if "linkedin" in kinds:
+        li = settings.get("linkedin") or {}
+        described = {r[0] for r in conn.execute(
+            "select id from jobs where source = 'linkedin' and description is not null")}
+        budget = max(0, int(li.get("details_per_day", 8)) - details_used(conn, now))
+
+        async def run() -> tuple[list[dict], int]:
+            async with (linkedin or jobs_linkedin.session)(li) as call:
+                return await jobs_linkedin.read_linkedin(li, slow_index, rules, now, call, described, budget, pause)
+        try:
+            found, used = await asyncio.wait_for(run(), timeout=float(li.get("timeout_seconds", 600)))
+            save_batch(conn, found, None, stamp)
+            _add_details(conn, now, used)
+        except jobs_linkedin.Blocked as e:
+            errors["linkedin"] = str(e)[:200]
+            block_slow(conn, "linkedin", now, errors["linkedin"])
+            log.warning("job scout: LinkedIn stopped for today: %s", e)
+        except Exception as e:
+            errors["linkedin"] = f"{type(e).__name__}: {e}"[:200]
+            log.warning("job scout: LinkedIn failed: %s", errors["linkedin"])
+        cutoff = (now - timedelta(days=int(li.get("keep_days", 14)))).astimezone(timezone.utc).isoformat(timespec="seconds")
+        conn.execute("update jobs set open = 0 where source = 'linkedin' and open = 1 and last_seen < ?", (cutoff,))
+    for kind in ("workday", "linkedin"):
+        if kind in kinds:
+            st = _slow_state(conn, kind)
+            st["errors"] = {k: v for k, v in errors.items() if k.split(":")[0] == kind}
+            st["errors_on"] = now.astimezone(ET).date().isoformat()
+            _put(conn, SLOW_KEY + kind, st)
+    return errors
+
+
 async def scan(conn: sqlite3.Connection, settings: dict, now: datetime, get_json=get_json, get_text=get_text,
-               notify: bool = True) -> dict:
-    """Read every feed, store, judge, find duplicates; returns the matches not yet announced.
+               notify: bool = True, kinds=("boards",), post_json=post_json, linkedin=None, slow_index: int = 0,
+               pause=asyncio.sleep) -> dict:
+    """Read the feeds named by kinds ("boards", "workday", "linkedin"), store, judge, find duplicates;
+    returns the matches not yet announced.
 
     With notify=False (market hours) they stay unannounced and come back in a later scan's "new".
     """
     rules = Rules.from_settings(settings)
     stamp = now.astimezone(timezone.utc).isoformat(timespec="seconds")
     errors: dict[str, str] = {}
-    for feed in feeds(settings.get("sources") or {}):
+    for feed in feeds(settings.get("sources") or {}) if "boards" in kinds else []:
         try:
             body = await asyncio.to_thread(get_json, feed["url"])
             found = [j for j in feed["parse"](body) if title_ok(j["title"], rules, bool(j.get("internship")))]
@@ -171,12 +225,15 @@ async def scan(conn: sqlite3.Connection, settings: dict, now: datetime, get_json
         except Exception as e:  # one feed down never stops the others
             errors[feed["name"]] = f"{type(e).__name__}: {e}"[:200]
             log.warning("job scout: %s failed: %s", feed["name"], errors[feed["name"]])
+    errors.update(await _read_slow(conn, settings, kinds, rules, now, stamp, get_json, post_json, linkedin,
+                                   slow_index, pause))
     _judge_all(conn, rules, now)
     dedupe(conn)
     fetched = 0
+    # LinkedIn and Workday pages are never fetched here: Workday gave its details, LinkedIn needs the session
     for row in conn.execute("select * from jobs where open = 1 and dupe_of is null and description is null "
                             "and match = 1 and (term = 'not stated' or place = 'location unclear') "
-                            "order by first_seen desc").fetchall():
+                            "and source not in ('linkedin', 'workday') order by first_seen desc").fetchall():
         if fetched >= MAX_PAGES:
             break
         fetched += 1
@@ -198,8 +255,15 @@ async def scan(conn: sqlite3.Connection, settings: dict, now: datetime, get_json
         conn.execute(f"update jobs set notified_at = ? where id in ({marks}) or dupe_of in ({marks})",
                      (stamp, *ids, *ids))
     count = conn.execute("select count(*) from jobs where match = 1 and open = 1 and dupe_of is null").fetchone()[0]
+    shown = dict(errors)
+    today = now.astimezone(ET).date().isoformat()
+    for kind in ("workday", "linkedin"):  # a slow source's failure today stays on show until it next runs
+        st = _slow_state(conn, kind)
+        if kind not in kinds and st.get("errors_on") == today:
+            for k, v in (st.get("errors") or {}).items():
+                shown.setdefault(k, v)
     conn.execute("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value",
-                 (STATUS_KEY, json.dumps({"at": stamp, "errors": errors, "matches": count})))
+                 (STATUS_KEY, json.dumps({"at": stamp, "errors": shown, "matches": count})))
     return {"new": new, "errors": errors, "matches": count}
 
 
@@ -251,6 +315,82 @@ def last_run(conn: sqlite3.Connection) -> str | None:
 def mark_run(conn: sqlite3.Connection, now: datetime) -> None:
     conn.execute("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value",
                  (LAST_KEY, now.astimezone(timezone.utc).isoformat(timespec="seconds")))
+
+
+# ---------- the slow sources (Workday, LinkedIn): once per window, at a time that changes daily ----------
+SLOW_KEY = "job_scout_slow:"
+DETAILS_KEY = "job_scout_linkedin_details"
+WINDOWS = [["07:30", "09:00"], ["16:30", "18:00"]]  # outside market hours: never load the PC mid-trade
+WORKDAY_SEARCH = ["data engineer", "data engineering", "ETL", "data pipeline", "data platform"]
+
+
+def _get(conn: sqlite3.Connection, key: str) -> dict:
+    row = conn.execute("select value from settings where key = ?", (key,)).fetchone()
+    try:
+        v = json.loads(row[0]) if row else {}
+    except ValueError:
+        v = {}
+    return v if isinstance(v, dict) else {}
+
+
+def _put(conn: sqlite3.Connection, key: str, value: dict) -> None:
+    conn.execute("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value",
+                 (key, json.dumps(value)))
+
+
+def _slow_state(conn: sqlite3.Connection, kind: str) -> dict:
+    return _get(conn, SLOW_KEY + kind)
+
+
+def _hm(day: datetime, hm: str) -> datetime:
+    h, m = (int(x) for x in str(hm).split(":"))
+    return day.replace(hour=h, minute=m, second=0, microsecond=0)
+
+
+def slow_start(now: datetime, kind: str, index: int, window) -> datetime:
+    """The day's run time inside the window: fixed for that day, different from day to day."""
+    t = now.astimezone(ET)
+    start, end = _hm(t, window[0]), _hm(t, window[1])
+    span = max(1, int((end - start).total_seconds() // 60) - 5)  # at least 5 minutes before the window shuts
+    seed = hashlib.sha256(f"{t.date()}|{kind}|{index}".encode()).digest()
+    return start + timedelta(minutes=int.from_bytes(seed[:4], "big") % span)
+
+
+def slow_due(conn: sqlite3.Connection, kind: str, now: datetime, cfg: dict | None) -> int | None:
+    """The window (0, 1 ...) whose run is due now, or None. A window missed (PC asleep) is not made up."""
+    if not cfg or cfg.get("enabled", True) is False:
+        return None
+    t = now.astimezone(ET)
+    if cfg.get("weekdays_only") and t.weekday() >= 5:
+        return None
+    st = _slow_state(conn, kind)
+    if st.get("blocked") == t.date().isoformat():
+        return None
+    for i, w in enumerate(cfg.get("windows") or WINDOWS):
+        if slow_start(t, kind, i, w) <= t < _hm(t, w[1]) and st.get("done") != f"{t.date()}#{i}":
+            return i
+    return None
+
+
+def mark_slow(conn: sqlite3.Connection, kind: str, now: datetime, index: int) -> None:
+    st = _slow_state(conn, kind)
+    st["done"] = f"{now.astimezone(ET).date()}#{index}"
+    _put(conn, SLOW_KEY + kind, st)
+
+
+def block_slow(conn: sqlite3.Connection, kind: str, now: datetime, why: str) -> None:
+    st = _slow_state(conn, kind)
+    st.update(blocked=now.astimezone(ET).date().isoformat(), why=why)
+    _put(conn, SLOW_KEY + kind, st)
+
+
+def details_used(conn: sqlite3.Connection, now: datetime) -> int:
+    d = _get(conn, DETAILS_KEY)
+    return int(d.get("n") or 0) if d.get("date") == now.astimezone(ET).date().isoformat() else 0
+
+
+def _add_details(conn: sqlite3.Connection, now: datetime, used: int) -> None:
+    _put(conn, DETAILS_KEY, {"date": now.astimezone(ET).date().isoformat(), "n": details_used(conn, now) + used})
 
 
 def _seen(s: str | None) -> datetime | None:

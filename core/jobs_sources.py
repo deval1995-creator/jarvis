@@ -144,18 +144,24 @@ def feeds(sources: dict) -> list[dict]:
     return out
 
 
-def _get(url: str, timeout: float) -> bytes:
+def _get(url: str, timeout: float, headers: dict | None = None, data: bytes | None = None) -> bytes:
     if not str(url or "").lower().startswith(("https://", "http://")):
         raise ValueError(f"not a web address: {str(url)[:80]!r}")  # never file:, ftp: ... from a feed
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, "Accept": "*/*", **(headers or {})})
     with urllib.request.urlopen(req, timeout=min(timeout, 30)) as resp:  # noqa: S310 (https feeds from settings)
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}")
         return resp.read(MAX_BYTES)
 
 
-def get_json(url: str, timeout: float = 30) -> object:
-    return json.loads(_get(url, timeout).decode("utf-8", "replace"))
+def get_json(url: str, timeout: float = 30, headers: dict | None = None) -> object:
+    return json.loads(_get(url, timeout, headers).decode("utf-8", "replace"))
+
+
+def post_json(url: str, payload: dict, headers: dict | None = None, timeout: float = 30) -> object:
+    body = json.dumps(payload).encode("utf-8")
+    h = {"Content-Type": "application/json", "Accept": "application/json", **(headers or {})}
+    return json.loads(_get(url, timeout, h, body).decode("utf-8", "replace"))
 
 
 def get_text(url: str, timeout: float = 30) -> str:

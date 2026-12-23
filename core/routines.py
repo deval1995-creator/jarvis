@@ -165,11 +165,13 @@ def make_routines(ctx: RoutineContext) -> tuple[list[Routine], list]:
         t = now.astimezone(ET)
         return is_market_day(t.date()) and "09:30" <= t.strftime("%H:%M") < "16:00"
 
-    async def _scan(now: datetime, settings: dict, always_show: bool) -> dict:
-        jobs.mark_run(ctx.conn, now)  # before the scan, so a restart mid-scan doesn't run it twice
+    async def _scan(now: datetime, settings: dict, always_show: bool, kinds=("boards",), slow_index: int = 0) -> dict:
+        if "boards" in kinds:
+            jobs.mark_run(ctx.conn, now)  # before the scan, so a restart mid-scan doesn't run it twice
         quiet = not always_show and _market_open(now)  # never interrupt trading: new jobs wait for the close
         result = await jobs.scan(ctx.conn, settings, now, get_json=jobs.get_json, get_text=jobs.get_text,
-                                 notify=not quiet)
+                                 notify=not quiet, kinds=tuple(kinds), post_json=jobs.post_json,
+                                 slow_index=slow_index)
         if quiet:
             return result
         if result["new"]:
@@ -183,11 +185,22 @@ def make_routines(ctx: RoutineContext) -> tuple[list[Routine], list]:
         if ctx.conn is None or (running is not None and not running.done()):
             return
         settings = jobs.load_settings()
-        if settings is None or not jobs.due(now, jobs.last_run(ctx.conn)):
+        if settings is None:
             return
-        jobs.mark_run(ctx.conn, now)
+        kinds = ["boards"] if jobs.due(now, jobs.last_run(ctx.conn)) else []
+        # Workday and LinkedIn run once in each of their windows (outside market hours), not hourly
+        slow = {k: jobs.slow_due(ctx.conn, k, now, settings.get(k)) for k in ("workday", "linkedin")}
+        for k, i in slow.items():
+            if i is not None:
+                kinds.append(k)
+                jobs.mark_slow(ctx.conn, k, now, i)  # before the scan, so a restart doesn't run the window twice
+        if not kinds:
+            return
+        if "boards" in kinds:
+            jobs.mark_run(ctx.conn, now)
         # in the background: a scan reads ~45 feeds and must not hold up the scheduler's tick
-        job_scout_watcher.task = asyncio.create_task(_scan(now, settings, always_show=False))
+        job_scout_watcher.task = asyncio.create_task(
+            _scan(now, settings, always_show=False, kinds=kinds, slow_index=slow["linkedin"] or 0))
 
     job_scout_watcher.task = None
 

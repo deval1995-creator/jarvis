@@ -108,7 +108,7 @@
   reset.onclick = () => { P.reset(); renderPanelList(); };
   panels.append(plist, reset);
   function renderPanelList() {
-    const names = { day: "day", market: "market", any: "" };
+    const names = { day: "day", market: "market", jobs: "jobs", any: "" };
     plist.replaceChildren(...P.list().map((p) => {
       const l = el("label", "pitem"), cb = el("input");
       cb.type = "checkbox"; cb.checked = !p.hidden;

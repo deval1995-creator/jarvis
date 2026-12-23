@@ -116,6 +116,26 @@
     .sort(([a, i], [b, j]) => (!!a.forced - !!b.forced) || (a.order || 0) - (b.order || 0) || i - j)
     .map(([p]) => p.id);
 
+
+  // ---------- the Jobs tab: the Job Scout's open matches (GET /api/jobs) ----------
+  const dayFmt = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
+  function jobRows(jobs, now) {
+    const t = (now || new Date()).getTime();
+    return (jobs || []).map((j) => {
+      const seen = j.first_seen ? new Date(j.first_seen) : null;
+      const ok = seen && !isNaN(seen), fresh = !!ok && t - seen.getTime() < 864e5;
+      const where = (j.location || "location not given") + (j.place === "location unclear" ? " (location unclear)" : "");
+      const term = !j.term || j.term === "not stated" ? "term not stated" : j.term;
+      return { company: j.company || "", title: j.title || "", url: /^https?:\/\//i.test(j.url || "") ? j.url : "",
+               where, term, said: String(j.term_said || "").slice(0, 80), when: fresh ? "new" : ok ? dayFmt.format(seen) : "", fresh };
+    });
+  }
+  function jobsNote(at, errors) {
+    if (!at) return "not scanned yet";
+    const n = Object.keys(errors || {}).length;
+    return `last scan ${hmOf(at)} ET` + (n ? ` · ${n} feed${n === 1 ? "" : "s"} failed` : "");
+  }
+
   globalThis.JarvisLogic = { etNow, layoutFor, clampPos, isHidden, ranToday, hmOf, morningCheck, systemsSummary, nearestZones, forwardFor,
-                             holdingFrom, stackOrder };
+                             holdingFrom, stackOrder, jobRows, jobsNote };
 })();

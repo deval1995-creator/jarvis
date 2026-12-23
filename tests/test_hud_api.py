@@ -132,3 +132,10 @@ def test_api_jobs_lists_matches(tmp_path, monkeypatch):
 def test_show_jobs_is_an_allowed_tool():
     from core import tools_mcp
     assert "mcp__tools__show_jobs" in tools_mcp.ALLOWED_TOOLS
+
+
+def test_jobs_tab_is_served_and_loaded(client):
+    assert client.get("/static/jobs.js").status_code == 200
+    html = client.get("/").text
+    assert 'data-layout="jobs"' in html
+    assert html.index("/static/hudlogic.js") < html.index("/static/jobs.js") < html.index("/static/drawer.js")

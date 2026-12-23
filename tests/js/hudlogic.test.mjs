@@ -192,3 +192,30 @@ test('panels brought in from the other layout stack below the native ones', () =
 });
 
 console.log(`hudlogic: ${n} tests passed`);
+
+// ---------- the Jobs tab ----------
+test('a Jobs choice holds like any manual choice until the next switch time', () => {
+  assert.equal(L.layoutFor(at('11:30'), true, false, { layout: 'jobs', ...at('11:00') }), 'jobs');
+  assert.equal(L.layoutFor(at('09:25'), true, false, { layout: 'jobs', ...at('09:00') }), 'market');
+});
+test('jobRows: new within 24 h, else the New York date; unclear places and unstated terms say so', () => {
+  const now = new Date('2026-12-23T16:30:00Z');
+  const rows = plain(L.jobRows([
+    { company: 'Mackenzie Investments', title: 'Data Engineer Intern', url: 'https://x.test/1', location: 'Toronto, ON',
+      place: 'Ontario', term: 'Summer 2027', term_said: 'summer term position (May to August 2027)', first_seen: '2026-12-23T16:23:25+00:00' },
+    { company: 'Canadian Solar', title: 'Data Engineer Intern', url: '', location: 'Remote', place: 'location unclear',
+      term: 'not stated', term_said: '', first_seen: '2026-12-11T13:05:00+00:00' },
+    { company: 'Acme', title: 'ETL Co-op', url: 'file:///c:/x', location: '', place: '', term: null, first_seen: null },
+  ], now));
+  assert.deepEqual(rows[0], { company: 'Mackenzie Investments', title: 'Data Engineer Intern', url: 'https://x.test/1',
+    where: 'Toronto, ON', term: 'Summer 2027', said: 'summer term position (May to August 2027)', when: 'new', fresh: true });
+  assert.equal(rows[1].when, 'Dec 11'); assert.equal(rows[1].fresh, false);
+  assert.equal(rows[1].where, 'Remote (location unclear)'); assert.equal(rows[1].term, 'term not stated');
+  assert.equal(rows[2].url, '', 'only web links are kept');
+  assert.equal(rows[2].where, 'location not given'); assert.equal(rows[2].when, '');
+});
+test('jobsNote: when the last scan ran, and how many feeds failed', () => {
+  assert.equal(L.jobsNote('2026-12-23T16:23:25+00:00', {}), 'last scan 11:23 ET');
+  assert.equal(L.jobsNote('2026-12-23T16:23:25+00:00', { a: 'x', b: 'y' }), 'last scan 11:23 ET · 2 feeds failed');
+  assert.equal(L.jobsNote(null, {}), 'not scanned yet');
+});

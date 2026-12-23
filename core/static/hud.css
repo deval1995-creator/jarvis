@@ -267,6 +267,14 @@ body.market #orb { top: 40%; width: min(52vh, 44vw); }
 .win .it { display: grid; grid-template-columns: 130px 1fr; gap: 10px; border-left: 2px solid var(--accent); padding: 4px 10px; }
 .win .it .wh { color: var(--accent); font-size: 12px; } .win .it .d { color: var(--dim); font-size: 11.5px; }
 .win .it a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--edge-hi); }
+.jobs-panel .jhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.jobs-panel .jlist { display: flex; flex-direction: column; gap: 7px; max-height: 70vh; overflow-y: auto; }
+.jobs-panel .jit { display: grid; grid-template-columns: 52px 1fr; gap: 10px; border-left: 2px solid var(--edge-hi); padding: 4px 10px; }
+.jobs-panel .jit.fresh { border-left-color: var(--accent); }
+.jobs-panel .jw { color: var(--dim); font: 11px var(--mono); } .jobs-panel .jit.fresh .jw { color: var(--accent); }
+.jobs-panel .jt { color: var(--text); text-decoration: none; } .jobs-panel a.jt { border-bottom: 1px solid var(--edge-hi); }
+.jobs-panel a.jt:hover { color: var(--accent); border-bottom-color: var(--accent); }
+.jobs-panel .jd { color: var(--dim); font-size: 11.5px; margin-top: 2px; }
 .win .it a:hover { color: var(--accent); border-bottom-color: var(--accent); }
 .win .note { margin-top: 10px; font-size: 11.5px; color: var(--dim); }
 .win img.wimg { display: block; width: 100%; height: auto; border-radius: 8px; }

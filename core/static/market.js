@@ -180,7 +180,7 @@
     if (!H.position) return;  // nothing heard yet: don't guess "flat" and flip the page under an open trade
     const l = L.layoutFor(L.etNow(), marketDay(), holding === true, override());
     P.setLayout(l);
-    document.getElementById("modeName").textContent = l === "market" ? "MARKET OPEN · QQQ 0DTE" : "PERSONAL ASSISTANT";
+    document.getElementById("modeName").textContent = l === "market" ? "MARKET OPEN · QQQ 0DTE" : l === "jobs" ? "JOB SCOUT · DATA ENGINEERING" : "PERSONAL ASSISTANT";
     for (const b of document.querySelectorAll("#layoutToggle button")) b.classList.toggle("on", b.dataset.layout === l);
   }
   for (const b of document.querySelectorAll("#layoutToggle button"))

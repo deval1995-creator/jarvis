@@ -145,3 +145,18 @@ def test_leaf_unwraps_task_group_errors():
     assert isinstance(leaf(e), Blocked)
     plain = ValueError("x")
     assert leaf(plain) is plain
+
+
+def test_body_of_joins_a_reply_split_into_pieces():
+    from types import SimpleNamespace as NS
+    from core.jobs_linkedin import body_of
+    whole = json.dumps({"job_ids": ["1"], "sections": {"search_results": "a\nb"}})
+    parts = [NS(text=whole[:20]), NS(text=whole[20:])]
+    assert body_of(NS(content=parts, isError=False))["job_ids"] == ["1"]
+
+
+def test_body_of_ignores_a_notice_after_the_reply():
+    from types import SimpleNamespace as NS
+    from core.jobs_linkedin import body_of
+    parts = [NS(text=json.dumps({"job_ids": ["7"]})), NS(text="Update available: mcp-server-linkedin 4.33.0 is out")]
+    assert body_of(NS(content=parts, isError=False)) == {"job_ids": ["7"]}

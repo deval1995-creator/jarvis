@@ -143,9 +143,9 @@ def body_of(res) -> dict:
     if isinstance(body, dict) and "result" in body and len(body) == 1:
         body = body["result"]
     if not isinstance(body, dict):
-        text = "\n".join(getattr(c, "text", "") or "" for c in getattr(res, "content", None) or [])
-        try:
-            body = json.loads(text)
+        text = "".join(getattr(c, "text", "") or "" for c in getattr(res, "content", None) or [])  # one reply may come in pieces
+        try:  # the first JSON value; the server may add a notice after it ("Update available: ...")
+            body = json.JSONDecoder().raw_decode(text.strip())[0]
         except ValueError:
             body = {"error": text}
         if not isinstance(body, dict):

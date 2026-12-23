@@ -127,3 +127,21 @@ def test_a_job_title_mentioning_login_is_not_a_wall():
     p = _load("linkedin_search.json")
     p["sections"]["search_results"] = p["sections"]["search_results"].replace("Data Analyst Intern", "Login Security Intern")
     assert payload_of(p) is p
+
+
+def test_body_of_reads_old_and_new_mcp_results():
+    from types import SimpleNamespace as NS
+    from core.jobs_linkedin import body_of
+    text = NS(text=json.dumps({"job_ids": ["1"]}))
+    assert body_of(NS(content=[text], isError=False)) == {"job_ids": ["1"]}  # older mcp: no structuredContent
+    assert body_of(NS(structuredContent={"result": {"job_ids": []}}, content=[], isError=False)) == {"job_ids": []}
+    with pytest.raises(Blocked):
+        body_of(NS(content=[NS(text="Please log in to continue")], isError=True))
+
+
+def test_leaf_unwraps_task_group_errors():
+    from core.jobs_linkedin import leaf
+    e = ExceptionGroup("tg", [ExceptionGroup("tg", [Blocked("log in")])])
+    assert isinstance(leaf(e), Blocked)
+    plain = ValueError("x")
+    assert leaf(plain) is plain

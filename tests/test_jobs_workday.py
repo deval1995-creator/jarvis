@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from core.jobs_rules import Rules
-from core.jobs_workday import from_workday, posted_on, read_workday
+from core.jobs_workday import from_workday, posted_on, read_workday, student_facet
 from tests.test_jobs_rules import SETTINGS
 
 FIX = Path(__file__).parent / "fixtures" / "jobs"
@@ -50,16 +50,34 @@ def test_from_workday_without_details_uses_the_list():
     assert j["posted_at"].startswith("2026-12-17")  # "Posted 3 Days Ago"
 
 
+FACETS = [
+    {"facetParameter": "timeType", "descriptor": "Full/Part-time", "values": [{"descriptor": "Part time", "id": "pt"}]},
+    {"facetParameter": "workerSubType", "descriptor": "Job Type", "values": [
+        {"descriptor": "Regular", "id": "reg"}, {"descriptor": "Student/Coop (Fixed Term)", "id": "stu", "count": 2}]},
+    {"facetParameter": "locationMainGroup", "values": [{"facetParameter": "locations", "descriptor": "Locations",
+                                                         "values": [{"descriptor": "Toronto", "id": "to"}]}]},
+]
+
+
 class FakeWorkday:
-    def __init__(self, pages=None, shape_ok=True):
+    def __init__(self, pages=None, shape_ok=True, facets=()):
         self.posts, self.gets, self.pauses = [], [], []
         self.pages = pages
         self.shape_ok = shape_ok
+        self.facets = list(facets)
 
     def post_json(self, url, payload, headers=None):
         self.posts.append((url, payload, headers))
         if not self.shape_ok:
             return {"error": "maintenance"}
+        if payload["limit"] == 1:  # the probe: what filters this employer has
+            return {"total": 900, "facets": self.facets, "jobPostings": []}
+        if payload["appliedFacets"]:
+            return {"total": 2, "jobPostings": [
+                {"title": "Data Engineering - Summer 2027 (4 months)", "externalPath": "/job/T/de", "locationsText": "Toronto, ON",
+                 "postedOn": "Posted Today"},
+                {"title": "Wealth Management Co-op", "externalPath": "/job/T/wm", "locationsText": "Toronto, ON",
+                 "postedOn": "Posted Today"}]}
         if self.pages is not None:
             return self.pages[payload["offset"] // payload["limit"]]
         return _load("workday_search.json")
@@ -77,9 +95,10 @@ def test_read_workday_searches_each_role_and_reads_only_matching_titles():
     got = asyncio.run(read_workday(BOARD, ["data engineer", "data platform"], RULES, NOW, post_json=fake.post_json,
                                    get_json=fake.get_json, pause=fake.pause, pause_seconds=6))
     api = "https://acme.wd3.myworkdayjobs.com/wday/cxs/acme/Careers"
-    assert [u for u, _, _ in fake.posts] == [f"{api}/jobs", f"{api}/jobs"]
-    assert [p["searchText"] for _, p, _ in fake.posts] == ["data engineer", "data platform"]
-    assert fake.posts[0][1] == {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": "data engineer"}
+    assert [u for u, _, _ in fake.posts] == [f"{api}/jobs"] * 3
+    assert fake.posts[0][1] == {"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": ""}  # no student filter
+    assert [p["searchText"] for _, p, _ in fake.posts[1:]] == ["data engineer", "data platform"]
+    assert fake.posts[1][1] == {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": "data engineer"}
     h = fake.posts[0][2]
     assert h["Origin"] == "https://acme.wd3.myworkdayjobs.com"
     assert h["Referer"] == "https://acme.wd3.myworkdayjobs.com/en-US/Careers"
@@ -100,7 +119,7 @@ def test_read_workday_pages_by_the_first_total():
     fake = FakeWorkday(pages=[{"total": 21, "jobPostings": page(20, 0)}, {"total": 0, "jobPostings": page(1, 20)}])
     got = asyncio.run(read_workday(BOARD, ["data engineer"], RULES, NOW, post_json=fake.post_json,
                                    get_json=fake.get_json, pause=fake.pause, pause_seconds=0))
-    assert [p["offset"] for _, p, _ in fake.posts] == [0, 20]
+    assert [p["offset"] for _, p, _ in fake.posts[1:]] == [0, 20]
     assert len(got) == 21
 
 
@@ -109,3 +128,23 @@ def test_read_workday_wrong_shape_raises_so_the_board_is_not_closed():
     with pytest.raises(ValueError):
         asyncio.run(read_workday(BOARD, ["data engineer"], RULES, NOW, post_json=fake.post_json,
                                  get_json=fake.get_json, pause=fake.pause, pause_seconds=0))
+
+
+def test_student_facet_finds_the_student_job_type():
+    assert student_facet(FACETS) == ("workerSubType", ["stu"])
+    category = [{"facetParameter": "jobFamilyGroup", "values": [
+        {"descriptor": "Technology", "id": "t"}, {"descriptor": "Internship and Rotational Program", "id": "irp"}]}]
+    assert student_facet(category) == ("jobFamilyGroup", ["irp"])
+    assert student_facet([{"facetParameter": "timeType", "values": [{"descriptor": "Full time", "id": "ft"}]}]) is None
+    assert student_facet(None) is None
+
+
+def test_read_workday_uses_the_student_filter_and_checks_the_role_itself():
+    fake = FakeWorkday(facets=FACETS)
+    got = asyncio.run(read_workday(BOARD, ["data engineer"], RULES, NOW, post_json=fake.post_json,
+                                   get_json=fake.get_json, pause=fake.pause, pause_seconds=0))
+    assert fake.posts[1][1] == {"appliedFacets": {"workerSubType": ["stu"]}, "limit": 20, "offset": 0, "searchText": ""}
+    assert len(fake.posts) == 2  # no word searches when the filter exists
+    # the title has no "intern"/"co-op", but the filter says it's a student posting; the wealth role isn't data
+    assert [j["id"] for j in got] == ["workday:acme:/job/T/de"]
+    assert got[0]["internship"] is True  # so the rules don't ask the title for "intern" again

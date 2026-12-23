@@ -301,7 +301,7 @@ def test_scan_of_workday_only_leaves_the_boards_alone(conn):
 
     got = asyncio.run(jobs.scan(conn, _wd_settings(), NOW, get_json=get_json, get_text=no_text,
                                 kinds=("workday",), post_json=post_json))
-    assert got["errors"] == {} and len(posts) == 1
+    assert got["errors"] == {} and len(posts) == 2  # the filter probe, then the word search
     ids = {r["id"] for r in got["new"]}
     assert "workday:acme:/job/Toronto-ON/Data-Engineer-Co-op_R100" in ids
     # the boards' rows stay open though no board was read this time

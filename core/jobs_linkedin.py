@@ -130,6 +130,29 @@ async def read_linkedin(cfg: dict, index: int, rules: Rules, now: datetime, call
     return found, used
 
 
+def leaf(e: BaseException) -> BaseException:
+    """The first real error inside (nested) task-group errors, so a login wall still reads as Blocked."""
+    while isinstance(e, BaseExceptionGroup) and e.exceptions:
+        e = e.exceptions[0]
+    return e
+
+
+def body_of(res) -> dict:
+    """A tool result as a dict, from structuredContent where the mcp library has it, else from the text."""
+    body = getattr(res, "structuredContent", None)
+    if isinstance(body, dict) and "result" in body and len(body) == 1:
+        body = body["result"]
+    if not isinstance(body, dict):
+        text = "\n".join(getattr(c, "text", "") or "" for c in getattr(res, "content", None) or [])
+        try:
+            body = json.loads(text)
+        except ValueError:
+            body = {"error": text}
+        if not isinstance(body, dict):
+            body = {"error": text}
+    return payload_of(body, is_error=bool(getattr(res, "isError", False)))
+
+
 @asynccontextmanager
 async def session(cfg: dict):
     """Start the LinkedIn MCP server (stdio) on the saved session; yields call(name, args) -> payload."""
@@ -138,21 +161,14 @@ async def session(cfg: dict):
 
     cmd = list(cfg.get("command") or COMMAND)
     env = {**os.environ, "UV_HTTP_TIMEOUT": "300", **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}}
-    async with stdio_client(StdioServerParameters(command=cmd[0], args=cmd[1:], env=env)) as (r, w):
-        async with ClientSession(r, w) as s:
-            await s.initialize()
+    try:
+        async with stdio_client(StdioServerParameters(command=cmd[0], args=cmd[1:], env=env)) as (r, w):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
 
-            async def call(name: str, args: dict) -> dict:
-                res = await s.call_tool(name, args)
-                body = res.structuredContent
-                if isinstance(body, dict) and "result" in body and len(body) == 1:
-                    body = body["result"]
-                if not isinstance(body, dict):
-                    text = "\n".join(getattr(c, "text", "") for c in res.content or [])
-                    try:
-                        body = json.loads(text)
-                    except ValueError:
-                        body = {"error": text}
-                return payload_of(body, is_error=bool(res.isError))
+                async def call(name: str, args: dict) -> dict:
+                    return body_of(await s.call_tool(name, args))
 
-            yield guarded(call)
+                yield guarded(call)
+    except BaseExceptionGroup as e:
+        raise leaf(e) from e
